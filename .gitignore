@@ -72,6 +72,10 @@ reports/near_duplicates.csv
 reports/*.tmp
 reports/figures/
 
+# Generated duplicate and leakage analysis artifact
+reports/leakage_analysis_report.json
+reports/leakage_analysis_report.json.tmp
+
 runs/
 logs/
 metrics/
