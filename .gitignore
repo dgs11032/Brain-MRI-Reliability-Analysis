@@ -85,6 +85,11 @@ reports/near_duplicate_planned_cross_split_review.csv
 reports/group_split_plan_report.json
 reports/group_split_validation_report.json
 
+# Generated Near Duplicate review artifacts
+reports/near_duplicate_review.html
+reports/near_duplicate_review_queue.csv
+reports/near_duplicate_review_report.json
+
 runs/
 logs/
 metrics/
