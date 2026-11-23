@@ -1,0 +1,77 @@
+# Brain MRI datasets and medical-image files
+data/
+datasets/
+raw_data/
+processed_data/
+annotations/private/
+*.nii
+*.nii.gz
+*.dcm
+*.dicom
+
+# Model checkpoints and exported model artifacts
+checkpoints/
+model_checkpoints/
+trained_models/
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.safetensors
+
+# Credentials and local secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials/
+secrets/
+.aws/
+
+# Local Python environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python caches, test output, and coverage
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+
+# Jupyter and notebook runtime artifacts
+.ipynb_checkpoints/
+profile_default/
+
+# Generated research artifacts and experiment logs
+artifacts/
+outputs/
+results/
+runs/
+logs/
+metrics/
+predictions/
+wandb/
+mlruns/
+
+# Build and package artifacts
+build/
+dist/
+*.egg-info/
+
+# Operating-system artifacts
+.DS_Store
+Thumbs.db

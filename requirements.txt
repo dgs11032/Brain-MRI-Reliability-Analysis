@@ -1,0 +1,26 @@
+# Initial dependencies for PyTorch-based brain MRI research.
+# Package installation is intentionally deferred.
+
+# Deep learning and medical imaging
+torch
+torchvision
+monai
+nibabel
+SimpleITK
+torchio
+
+# Scientific computing and data analysis
+numpy
+scipy
+pandas
+scikit-learn
+
+# Visualization and experiment utilities
+matplotlib
+seaborn
+tqdm
+PyYAML
+
+# Interactive research environment
+jupyterlab
+ipywidgets
