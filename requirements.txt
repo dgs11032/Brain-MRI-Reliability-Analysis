@@ -18,6 +18,10 @@ scipy
 pandas
 scikit-learn
 
+# Image quality and duplicate analysis
+Pillow
+ImageHash
+
 # Visualization and experiment utilities
 matplotlib
 seaborn

@@ -64,6 +64,14 @@ reports/data_inspection.json
 reports/data_inspection.json.tmp
 reports/download_summary.json
 reports/download_summary.json.tmp
+
+# Generated classification-quality audit artifacts
+reports/classification_quality_report.json
+reports/exact_duplicates.csv
+reports/near_duplicates.csv
+reports/*.tmp
+reports/figures/
+
 runs/
 logs/
 metrics/
