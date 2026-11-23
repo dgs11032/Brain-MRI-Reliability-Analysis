@@ -62,6 +62,8 @@ outputs/
 results/
 reports/data_inspection.json
 reports/data_inspection.json.tmp
+reports/download_summary.json
+reports/download_summary.json.tmp
 runs/
 logs/
 metrics/
