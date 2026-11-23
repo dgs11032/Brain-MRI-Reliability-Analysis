@@ -76,6 +76,15 @@ reports/figures/
 reports/leakage_analysis_report.json
 reports/leakage_analysis_report.json.tmp
 
+# Generated group-stratified split planning artifacts
+reports/classification_source_manifest.csv
+reports/classification_group_split_plan.csv
+reports/near_duplicate_cross_class_review.csv
+reports/near_duplicate_cross_provenance_review.csv
+reports/near_duplicate_planned_cross_split_review.csv
+reports/group_split_plan_report.json
+reports/group_split_validation_report.json
+
 runs/
 logs/
 metrics/
