@@ -1,6 +1,9 @@
 # Initial dependencies for PyTorch-based brain MRI research.
 # Package installation is intentionally deferred.
 
+# AWS metadata inspection (uses the SageMaker execution IAM role)
+boto3
+
 # Deep learning and medical imaging
 torch
 torchvision

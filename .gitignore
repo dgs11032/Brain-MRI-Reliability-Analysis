@@ -60,6 +60,8 @@ profile_default/
 artifacts/
 outputs/
 results/
+reports/data_inspection.json
+reports/data_inspection.json.tmp
 runs/
 logs/
 metrics/
