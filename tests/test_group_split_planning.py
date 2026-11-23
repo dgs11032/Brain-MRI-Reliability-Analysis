@@ -37,6 +37,45 @@ class GroupSplitPlanningTests(unittest.TestCase):
             },
         )
 
+    def test_exact_parser_contract_derives_counts_from_member_paths(self) -> None:
+        rows = [
+            self._exact_row("exact_a", "a" * 64, 2, "Training/class_a/a.jpg", "Training", True),
+            self._exact_row("exact_a", "a" * 64, 2, "Testing/class_a/a.jpg", "Testing", True),
+            self._exact_row("exact_b", "b" * 64, 3, "Training/class_b/b1.jpg", "Training", False),
+            self._exact_row("exact_b", "b" * 64, 3, "Training/class_b/b2.jpg", "Training", False),
+            self._exact_row("exact_b", "b" * 64, 3, "Training/class_b/b3.jpg", "Training", False),
+        ]
+
+        exact_by_hash = planner.parse_exact_groups(rows)
+        metrics = planner.exact_duplicate_metrics_from_groups(exact_by_hash)
+
+        self.assertEqual(metrics, {"group_count": 2, "member_image_count": 5, "additional_image_count": 3})
+        self.assertNotIn("declared_size", exact_by_hash["a" * 64])
+        self.assertEqual(len(exact_by_hash["a" * 64]["member_paths"]), 2)
+        self.assertEqual(10 - metrics["additional_image_count"], 7)
+
+    @unittest.skipUnless(
+        (Path(__file__).resolve().parents[1] / "reports" / "classification_quality_report.json").is_file(),
+        "requires local SageMaker-generated report artifacts",
+    )
+    def test_actual_exact_evidence_matches_report_totals(self) -> None:
+        project_root = Path(__file__).resolve().parents[1]
+        quality_path = project_root / "reports" / "classification_quality_report.json"
+        exact_path = project_root / "reports" / "exact_duplicates.csv"
+        leakage_path = project_root / "reports" / "leakage_analysis_report.json"
+
+        quality = planner.quality_info(planner.read_json_object(quality_path, "quality"))
+        leakage = planner.read_json_object(leakage_path, "leakage")
+        exact_by_hash = planner.parse_exact_groups(
+            planner.read_csv_rows(exact_path, planner.REQUIRED_EXACT_COLUMNS, "exact")
+        )
+        metrics = planner.validate_exact_evidence(quality, leakage, exact_by_hash)
+
+        self.assertEqual(metrics["group_count"], 300)
+        self.assertEqual(metrics["member_image_count"], 694)
+        self.assertEqual(metrics["additional_image_count"], 394)
+        self.assertEqual(quality["total_images"] - metrics["additional_image_count"], 2870)
+
     def test_group_assignment_is_reproducible_and_group_atomic(self) -> None:
         groups = [
             planner.CanonicalGroup("exact_a", "a" * 64, "class_a", ("Training/a.jpg", "Testing/a.jpg"), "Testing/a.jpg", True),
@@ -101,6 +140,31 @@ class GroupSplitPlanningTests(unittest.TestCase):
                     "exact_duplicate_group_count": 1,
                 },
             )
+
+    @staticmethod
+    def _exact_row(
+        group_id: str,
+        pixel_sha256: str,
+        group_size: int,
+        path: str,
+        split: str,
+        train_test_leakage: bool,
+    ) -> dict[str, str]:
+        return {
+            "group_id": group_id,
+            "pixel_sha256": pixel_sha256,
+            "group_size": str(group_size),
+            "path": path,
+            "split": split,
+            "class_name": "class_a" if group_id == "exact_a" else "class_b",
+            "width": "32",
+            "height": "32",
+            "mode": "RGB",
+            "file_size_bytes": "100",
+            "cross_class": "False",
+            "train_test_leakage": str(train_test_leakage),
+            "review_status": "requires_human_review",
+        }
 
     @staticmethod
     def _source_row(

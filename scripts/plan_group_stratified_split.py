@@ -478,6 +478,55 @@ def parse_exact_groups(rows: Iterable[dict[str, str]]) -> dict[str, JsonDict]:
     return by_hash
 
 
+def exact_duplicate_metrics_from_groups(exact_by_hash: dict[str, JsonDict]) -> JsonDict:
+    """Calculate validated exact-group counts from the parser's member_paths contract."""
+    member_count = sum(len(group["member_paths"]) for group in exact_by_hash.values())
+    additional_count = sum(
+        len(group["member_paths"]) - 1 for group in exact_by_hash.values()
+    )
+    return {
+        "group_count": len(exact_by_hash),
+        "member_image_count": member_count,
+        "additional_image_count": additional_count,
+    }
+
+
+def validate_exact_evidence(
+    quality: JsonDict,
+    leakage: JsonDict,
+    exact_by_hash: dict[str, JsonDict],
+) -> JsonDict:
+    """Cross-check parsed exact groups against both existing JSON report summaries."""
+    metrics = exact_duplicate_metrics_from_groups(exact_by_hash)
+    quality_exact = quality["exact"]
+    leakage_exact = require_mapping(
+        leakage.get("exact_duplicate_analysis"), "leakage.exact_duplicate_analysis"
+    )
+    expected_values = (
+        ("quality exact group count", quality_exact.get("group_count"), metrics["group_count"]),
+        (
+            "quality exact member count",
+            quality_exact.get("duplicate_image_count"),
+            metrics["member_image_count"],
+        ),
+        ("leakage exact group count", leakage_exact.get("group_count"), metrics["group_count"]),
+        (
+            "leakage exact member count",
+            leakage_exact.get("images_in_duplicate_groups"),
+            metrics["member_image_count"],
+        ),
+        (
+            "leakage additional duplicate count",
+            leakage_exact.get("additional_images_due_to_duplicates"),
+            metrics["additional_image_count"],
+        ),
+    )
+    for field, reported_value, calculated_value in expected_values:
+        if require_json_int(reported_value, field) != calculated_value:
+            raise PlanInputError(f"{field} does not match parsed exact duplicate groups.")
+    return metrics
+
+
 def parse_near_candidates(rows: Iterable[dict[str, str]]) -> list[JsonDict]:
     """Validate review candidates without treating any pHash pair as confirmed duplicate."""
     candidates: list[JsonDict] = []
@@ -1058,12 +1107,8 @@ def build_plan(args: argparse.Namespace, paths: JsonDict) -> tuple[JsonDict, dic
     near_rows = read_csv_rows(paths["near"], REQUIRED_NEAR_COLUMNS, "near_duplicates.csv")
     exact_by_hash = parse_exact_groups(exact_rows)
     near_candidates = parse_near_candidates(near_rows)
+    exact_evidence = validate_exact_evidence(quality, leakage_payload, exact_by_hash)
 
-    expected_exact = quality["exact"]
-    if require_json_int(expected_exact.get("group_count"), "exact_duplicates.group_count") != len(exact_by_hash):
-        raise PlanInputError("Exact duplicate group count does not match quality report.")
-    if require_json_int(expected_exact.get("duplicate_image_count"), "exact_duplicates.duplicate_image_count") != len(exact_rows):
-        raise PlanInputError("Exact duplicate member count does not match quality report.")
     expected_near = quality["near"]
     if require_json_int(expected_near.get("candidate_count"), "near_duplicates.candidate_count") != len(near_candidates):
         raise PlanInputError("Near duplicate candidate count does not match quality report.")
@@ -1078,8 +1123,8 @@ def build_plan(args: argparse.Namespace, paths: JsonDict) -> tuple[JsonDict, dic
 
     images = inventory_source_images(paths["data_root"], quality["maximum_decoded_pixels"])
     groups = validate_inventory(images, quality, exact_by_hash)
-    expected_canonical_count = quality["total_images"] - sum(
-        group["declared_size"] - 1 for group in exact_by_hash.values()
+    expected_canonical_count = (
+        quality["total_images"] - exact_evidence["additional_image_count"]
     )
     if len(groups) != expected_canonical_count:
         raise PlanInputError(
@@ -1143,6 +1188,7 @@ def build_plan(args: argparse.Namespace, paths: JsonDict) -> tuple[JsonDict, dic
             "new_split_materialized": False,
             "model_training_performed": False,
         },
+        "input_exact_evidence": exact_evidence,
         "canonicalization": duplicate,
         "split_targets": {
             "global": global_targets,
