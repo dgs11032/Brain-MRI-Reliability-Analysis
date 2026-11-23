@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import stat
+from html.parser import HTMLParser
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -143,6 +144,57 @@ class ReviewInputError(ValueError):
     """Raised when source artifacts or plan enrichment evidence are invalid."""
 
 
+class EmbeddedDashboardPayloadParser(HTMLParser):
+    """Extract one inert application/json script payload without executing HTML."""
+
+    def __init__(self, element_id: str) -> None:
+        super().__init__(convert_charrefs=False)
+        self.element_id = element_id
+        self._capturing = False
+        self._completed = False
+        self._fragments: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.casefold() != "script":
+            return
+        if dict(attrs).get("id") != self.element_id:
+            return
+        if self._capturing or self._completed:
+            raise ReviewInputError(f"HTML contains multiple #{self.element_id} JSON payloads.")
+        self._capturing = True
+
+    def handle_data(self, data: str) -> None:
+        if self._capturing:
+            self._fragments.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.casefold() == "script" and self._capturing:
+            self._capturing = False
+            self._completed = True
+
+    def payload_text(self) -> str:
+        """Return the captured script data after requiring a complete single element."""
+        if self._capturing or not self._completed:
+            raise ReviewInputError(f"HTML is missing a complete #{self.element_id} JSON payload.")
+        return "".join(self._fragments)
+
+
+def read_embedded_dashboard_payload(path: Path, element_id: str) -> JsonDict:
+    """Read an existing dashboard's JSON data without executing its HTML or scripts."""
+    parser = EmbeddedDashboardPayloadParser(element_id)
+    parser.feed(path.read_text(encoding="utf-8"))
+    parser.close()
+    try:
+        payload = json.loads(parser.payload_text())
+    except json.JSONDecodeError as exception:
+        raise ReviewInputError(
+            f"Existing dashboard #{element_id} payload is not valid JSON: {path}"
+        ) from exception
+    if not isinstance(payload, dict):
+        raise ReviewInputError(f"Existing dashboard #{element_id} payload must be a JSON object.")
+    return payload
+
+
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse options without opening reports, images, or network resources."""
     parser = argparse.ArgumentParser(
@@ -185,6 +237,14 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         "--skip-image-verification",
         action="store_true",
         help="Do not open source images to validate their CSV dimensions and modes.",
+    )
+    parser.add_argument(
+        "--refresh-html-only",
+        action="store_true",
+        help=(
+            "Regenerate only the existing HTML gallery from its embedded JSON payload. "
+            "CSV queues, JSON reports, figures, and source images are not changed."
+        ),
     )
     parser.add_argument(
         "--overwrite-output",
@@ -1034,8 +1094,65 @@ def create_figures(metrics: JsonDict, overwrite: bool) -> dict[str, str]:
     return {name: project_relative(path) for name, path in paths.items()}
 
 
+def dashboard_document_base_markup() -> str:
+    """Keep dashboard assets relative while repairing a JupyterLab editor-route base.
+
+    JupyterLab's HTML viewer normally injects a ``/files/`` base URL before it
+    renders an HTML file in its iframe.  The explicit relative base preserves
+    ordinary served-file behavior, while the small runtime fallback derives a
+    same-origin file URL only when an editor ``/lab/tree/`` route is the active
+    base.  No SageMaker domain, user name, or project path is embedded here.
+    """
+    return """<base href="./">
+<script>
+(() => {
+  const base = document.querySelector('base');
+  let activeBase = null;
+  try {
+    activeBase = new URL(base.href, document.baseURI);
+  } catch (_error) {
+    // A blob-backed preview can have no usable document-relative base yet.
+  }
+  if (activeBase !== null && activeBase.pathname.includes('/files/')) {
+    return;
+  }
+
+  const locations = [document.baseURI, window.location.href];
+  try {
+    if (window.parent !== window) {
+      locations.push(window.parent.location.href);
+    }
+  } catch (_error) {
+    // A cross-origin container cannot provide a fallback; retain the relative base.
+  }
+  for (const locationValue of locations) {
+    let locationUrl;
+    try {
+      locationUrl = new URL(locationValue, window.location.href);
+    } catch (_error) {
+      continue;
+    }
+    const treeMarker = '/lab/tree/';
+    const markerIndex = locationUrl.pathname.indexOf(treeMarker);
+    if (markerIndex < 0) {
+      continue;
+    }
+    const workspacePath = locationUrl.pathname.slice(markerIndex + treeMarker.length);
+    if (!workspacePath) {
+      continue;
+    }
+    base.href = new URL(
+      `${locationUrl.pathname.slice(0, markerIndex)}/files/${workspacePath}`,
+      locationUrl.origin,
+    ).href;
+    return;
+  }
+})();
+</script>"""
+
+
 def image_url(relative_path: str) -> str:
-    """Build an HTML-relative image URL without embedding or copying MRI data."""
+    """Build a percent-encoded reports-relative MRI URL without copying data."""
     return "../data/raw/classification/" + quote(relative_path, safe="/")
 
 
@@ -1064,6 +1181,7 @@ def render_html(candidates: list[JsonDict], metrics: JsonDict, page_size: int) -
 <head>
 <meta charset=\"utf-8\">
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+{dashboard_document_base_markup()}
 <title>NeuroScope AI Near Duplicate Review</title>
 <style>
 :root {{ color-scheme: light; --ink:#1f2937; --muted:#64748b; --line:#dbe3ee; --panel:#ffffff; --bg:#f3f6fa; --p1:#8b1e1e; --p2:#b45309; --p3:#6d28d9; --p4:#0f766e; --p5:#475569; }}
@@ -1105,6 +1223,7 @@ header {{ padding:24px max(20px,calc((100vw - 1500px)/2)); background:#0f172a; c
   const data = JSON.parse(document.getElementById('review-data').textContent);
   const state = {{ page: 0 }};
   const $ = (id) => document.getElementById(id);
+  const assetUrl = (value) => new URL(value, document.baseURI).href;
   const controls = ['search','classFilter','distanceFilter','crossSplitFilter','crossClassFilter','priorityFilter','sort'].map($);
   const unique = (values) => [...new Set(values)].sort((a,b) => String(a).localeCompare(String(b)));
   const option = (select, value, text) => {{ const node=document.createElement('option'); node.value=value; node.textContent=text; select.append(node); }};
@@ -1131,8 +1250,9 @@ header {{ padding:24px max(20px,calc((100vw - 1500px)/2)); background:#0f172a; c
   function imagePanel(candidate,side) {{
     const figure=document.createElement('figure'); const availability=candidate[`image_${{side}}_availability`];
     if (availability.status==='available' || availability.status==='not_checked') {{
-      const link=document.createElement('a'); link.href=candidate[`image_${{side}}_url`]; link.target='_blank'; link.rel='noopener';
-      const image=document.createElement('img'); image.src=candidate[`image_${{side}}_url`]; image.alt=`${{candidate.pair_id}} image ${{side.toUpperCase()}}`;
+      const resourceUrl=assetUrl(candidate[`image_${{side}}_url`]);
+      const link=document.createElement('a'); link.href=resourceUrl; link.target='_blank'; link.rel='noopener';
+      const image=document.createElement('img'); image.src=resourceUrl; image.alt=`${{candidate.pair_id}} image ${{side.toUpperCase()}}`;
       image.addEventListener('error', () => {{ const unavailable=document.createElement('div'); unavailable.className='unavailable'; unavailable.textContent=`Image unavailable: ${{candidate[`image_${{side}}_path`]}}`; link.replaceWith(unavailable); }});
       link.append(image); figure.append(link);
     }} else {{ const unavailable=document.createElement('div'); unavailable.className='unavailable'; unavailable.textContent=`Image unavailable (${{availability.status}}): ${{candidate[`image_${{side}}_path`]}}`; figure.append(unavailable); }}
@@ -1160,6 +1280,26 @@ header {{ padding:24px max(20px,calc((100vw - 1500px)/2)); background:#0f172a; c
 </script>
 </body>
 </html>"""
+
+
+def refresh_review_html(html_path: Path) -> None:
+    """Refresh only an existing HTML gallery from its inert embedded JSON payload."""
+    payload = read_embedded_dashboard_payload(html_path, "review-data")
+    candidates = payload.get("candidates")
+    metrics = payload.get("metrics")
+    page_size = payload.get("pageSize")
+    if (
+        not isinstance(candidates, list)
+        or not all(isinstance(candidate, dict) for candidate in candidates)
+        or not isinstance(metrics, dict)
+        or isinstance(page_size, bool)
+        or not isinstance(page_size, int)
+        or page_size < 1
+    ):
+        raise ReviewInputError("Existing Near Duplicate dashboard payload has an unsupported schema.")
+    # This explicit mode writes only html_path. It never regenerates review queues,
+    # reports, figures, split artifacts, or source MRI images.
+    write_text_new(html_path, render_html(candidates, metrics, page_size), overwrite=True)
 
 
 def queue_rows(candidates: Iterable[JsonDict]) -> list[JsonDict]:
@@ -1394,11 +1534,16 @@ def print_summary(report: JsonDict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Generate a manual review tool only; no source dataset mutation occurs."""
+    """Generate review outputs or explicitly refresh only an existing HTML gallery."""
     args = parse_arguments(argv)
     configure_logging(args.log_level)
     try:
         ensure_sagemaker_runtime()
+        if args.refresh_html_only:
+            html_path = resolve_project_path(REVIEW_HTML_PATH, must_exist=True)
+            refresh_review_html(html_path)
+            print(f"Near Duplicate HTML gallery refreshed: {html_path}")
+            return 0
         paths = validate_arguments(args)
         report, html_records, html_page = build_review(args, paths)
         write_outputs(report, html_records, html_page, args.overwrite_output)

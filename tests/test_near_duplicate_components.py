@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.parse import urljoin
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -309,11 +310,112 @@ class NearDuplicateComponentAnalysisTests(unittest.TestCase):
             component_analysis.image_url(image_b),
             "../data/raw/classification/Training/Alpha/regular%20image.jpg",
         )
+        self.assertIn('<base href="./">', page)
+        self.assertIn("new URL(value, document.baseURI)", page)
+        self.assertIn("link.href=resourceUrl", page)
+        self.assertIn("image.src=resourceUrl", page)
+        for control_id in (
+            "search",
+            "classFilter",
+            "crossClassFilter",
+            "crossSplitFilter",
+            "priorityFilter",
+            "sort",
+            "previous",
+            "next",
+        ):
+            self.assertIn(f'id="{control_id}"', page)
+        self.assertIn("renderNetwork", page)
+        self.assertIn("galleryMore", page)
+        self.assertEqual(
+            component_analysis.image_url("Training/glioma_tumor/gg (152).jpg"),
+            "../data/raw/classification/Training/glioma_tumor/gg%20%28152%29.jpg",
+        )
+        dashboard_url = (
+            "https://example.invalid/jupyterlab/default/files/NeuroScope-AI/"
+            "reports/near_duplicate_components.html"
+        )
+        base_url = urljoin(dashboard_url, "./")
+        self.assertEqual(
+            urljoin(base_url, "figures/near_duplicate_graph_overview.png"),
+            "https://example.invalid/jupyterlab/default/files/NeuroScope-AI/"
+            "reports/figures/near_duplicate_graph_overview.png",
+        )
+        self.assertEqual(
+            urljoin(
+                base_url,
+                component_analysis.image_url(
+                    "Training/glioma_tumor/gg (152).jpg"
+                ),
+            ),
+            "https://example.invalid/jupyterlab/default/files/NeuroScope-AI/"
+            "data/raw/classification/Training/glioma_tumor/gg%20%28152%29.jpg",
+        )
+        self.assertNotIn(
+            "/jupyterlab/default/files/NeuroScope-AI",
+            component_analysis.near_review.dashboard_document_base_markup(),
+        )
         relative_validation = component_analysis.validate_html_relative_paths(
             graph["nodes"].values()
         )
         self.assertEqual(relative_validation["status"], "passed")
         self.assertEqual(relative_validation["checked_mri_node_urls"], 2)
+
+    def test_html_only_refresh_preserves_component_csv_and_json(self) -> None:
+        """Refreshing component URL markup writes only the existing HTML dashboard."""
+        image_a = "Training/Alpha/a.jpg"
+        image_b = "Training/Alpha/b.jpg"
+        _, components = self.analyze(
+            [
+                candidate(
+                    "near_00001",
+                    image_a,
+                    digest("a"),
+                    "Alpha",
+                    "Training",
+                    image_b,
+                    digest("b"),
+                    "Alpha",
+                    "Training",
+                )
+            ]
+        )
+        records = component_analysis.html_components(components, {})
+        metrics = {
+            "component_count": 1,
+            "raw_graph_node_count": 2,
+            "canonical_group_count": 2,
+            "raw_near_candidate_count": 1,
+            "candidate_search_complete": True,
+            "plan_enrichment_status": "unavailable",
+        }
+        with TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            html_path = directory / "near_duplicate_components.html"
+            csv_path = directory / "near_duplicate_components.csv"
+            json_path = directory / "near_duplicate_component_report.json"
+            csv_path.write_text("reviewer state\npreserve\n", encoding="utf-8")
+            json_path.write_text('{"analysis":"preserved"}\n', encoding="utf-8")
+            legacy_page = component_analysis.render_html(records, metrics, 20).replace(
+                component_analysis.near_review.dashboard_document_base_markup(), ""
+            )
+            html_path.write_text(legacy_page, encoding="utf-8")
+
+            component_analysis.refresh_component_html(html_path)
+
+            refreshed = html_path.read_text(encoding="utf-8")
+            self.assertIn('<base href="./">', refreshed)
+            self.assertIn("new URL(value, document.baseURI)", refreshed)
+            self.assertEqual(csv_path.read_text(encoding="utf-8"), "reviewer state\npreserve\n")
+            self.assertEqual(
+                json_path.read_text(encoding="utf-8"), '{"analysis":"preserved"}\n'
+            )
+            payload = component_analysis.near_review.read_embedded_dashboard_payload(
+                html_path, "component-data"
+            )
+            self.assertEqual(payload["components"], records)
+            self.assertEqual(payload["metrics"], metrics)
+            self.assertEqual(payload["pageSize"], 20)
 
     def test_component_csv_has_required_summary_and_member_fields(self) -> None:
         """CSV rows expose the requested summary columns and unambiguous member paths."""

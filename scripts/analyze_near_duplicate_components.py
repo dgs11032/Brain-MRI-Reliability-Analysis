@@ -171,6 +171,14 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="Do not open MRI images to verify gallery path availability and metadata.",
     )
     parser.add_argument(
+        "--refresh-html-only",
+        action="store_true",
+        help=(
+            "Regenerate only the existing component HTML from its embedded JSON payload. "
+            "CSV, JSON, figures, and source images are not changed."
+        ),
+    )
+    parser.add_argument(
         "--overwrite-output",
         action="store_true",
         help="Allow replacement of prior component-analysis outputs only.",
@@ -1462,6 +1470,7 @@ def render_html(components: list[JsonDict], metrics: JsonDict, page_size: int) -
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+__DASHBOARD_DOCUMENT_BASE__
 <title>NeuroScope AI Near Duplicate Component Review</title>
 <style>
 :root { color-scheme:light; --ink:#172033; --muted:#60708a; --line:#d7e0ec; --panel:#fff; --bg:#f4f7fb; --p1:#991b1b; --p2:#b45309; --p3:#6d28d9; --p4:#0f766e; }
@@ -1506,6 +1515,7 @@ header { background:#0f172a; color:#fff; padding:26px max(20px,calc((100vw - 160
   const data = JSON.parse(document.getElementById('component-data').textContent);
   const state = { page: 0 };
   const $ = (id) => document.getElementById(id);
+  const assetUrl = (value) => new URL(value, document.baseURI).href;
   const controls = ['search','classFilter','crossClassFilter','crossSplitFilter','priorityFilter','sort'].map($);
   const svgNs = 'http://www.w3.org/2000/svg';
   const palette = ['#2563eb','#dc2626','#059669','#7c3aed','#d97706','#0891b2','#be123c','#4d7c0f'];
@@ -1544,7 +1554,7 @@ header { background:#0f172a; color:#fff; padding:26px max(20px,calc((100vw - 160
   }
   function memberPanel(member) {
     const figure=document.createElement('figure'); const availability=member.image_availability || {status:'not_checked'};
-    if (availability.status==='available' || availability.status==='not_checked') { const link=document.createElement('a'); link.href=member.image_url; link.target='_blank'; link.rel='noopener'; const image=document.createElement('img'); image.src=member.image_url; image.loading='lazy'; image.alt=`MRI image ${member.path}`; image.addEventListener('error', () => { const unavailable=document.createElement('div'); unavailable.className='unavailable'; unavailable.textContent=`Image unavailable: ${member.path}`; link.replaceWith(unavailable); }); link.append(image); figure.append(link); }
+    if (availability.status==='available' || availability.status==='not_checked') { const resourceUrl=assetUrl(member.image_url); const link=document.createElement('a'); link.href=resourceUrl; link.target='_blank'; link.rel='noopener'; const image=document.createElement('img'); image.src=resourceUrl; image.loading='lazy'; image.alt=`MRI image ${member.path}`; image.addEventListener('error', () => { const unavailable=document.createElement('div'); unavailable.className='unavailable'; unavailable.textContent=`Image unavailable: ${member.path}`; link.replaceWith(unavailable); }); link.append(image); figure.append(link); }
     else { const unavailable=document.createElement('div'); unavailable.className='unavailable'; unavailable.textContent=`Image ${availability.status}: ${member.path}`; figure.append(unavailable); }
     const caption=document.createElement('figcaption'); const list=document.createElement('dl'); list.className='meta'; [['Path',member.path],['Class',member.class_name],['Original provenance',member.source_provenance],['Proposed split',member.proposed_split || 'Unavailable'],['Exact group ID',member.exact_group_id || 'No exact duplicate group'],['Canonical group ID',member.canonical_group_id],['Role',member.raw_node_role],['Pixel SHA-256',member.pixel_sha256]].forEach(([label,value]) => list.append(...detail(label,value))); caption.append(list); figure.append(caption); return figure;
   }
@@ -1570,7 +1580,31 @@ header { background:#0f172a; color:#fff; padding:26px max(20px,calc((100vw - 160
 </body>
 </html>
 """
-    return template.replace("__COMPONENT_PAYLOAD__", embedded_json)
+    return (
+        template.replace(
+            "__DASHBOARD_DOCUMENT_BASE__", near_review.dashboard_document_base_markup()
+        ).replace("__COMPONENT_PAYLOAD__", embedded_json)
+    )
+
+
+def refresh_component_html(html_path: Path) -> None:
+    """Refresh only an existing component gallery from its inert embedded JSON data."""
+    payload = near_review.read_embedded_dashboard_payload(html_path, "component-data")
+    components = payload.get("components")
+    metrics = payload.get("metrics")
+    page_size = payload.get("pageSize")
+    if (
+        not isinstance(components, list)
+        or not all(isinstance(component, dict) for component in components)
+        or not isinstance(metrics, dict)
+        or isinstance(page_size, bool)
+        or not isinstance(page_size, int)
+        or page_size < 1
+    ):
+        raise ComponentInputError("Existing component dashboard payload has an unsupported schema.")
+    # This explicit mode writes only html_path. It never regenerates components CSV,
+    # component JSON, figures, split artifacts, or source MRI images.
+    write_text_new(html_path, render_html(components, metrics, page_size), overwrite=True)
 
 
 def component_csv_rows(components: Iterable[JsonDict]) -> list[JsonDict]:
@@ -2320,11 +2354,16 @@ def print_summary(report: JsonDict) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run only in SageMaker and never modify dataset, labels, or existing review outputs."""
+    """Run analysis or explicitly refresh only an existing component HTML gallery."""
     args = parse_arguments(argv)
     configure_logging(args.log_level)
     try:
         ensure_sagemaker_runtime()
+        if args.refresh_html_only:
+            html_path = resolve_project_path(COMPONENT_HTML_PATH, must_exist=True)
+            refresh_component_html(html_path)
+            print(f"Near Duplicate component HTML gallery refreshed: {html_path}")
+            return 0
         paths = validate_arguments(args)
         report, components, html_page = build_component_review(args, paths)
         write_outputs(
