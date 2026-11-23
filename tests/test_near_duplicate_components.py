@@ -1,0 +1,383 @@
+"""Synthetic tests for read-only Near Duplicate graph component analysis."""
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import analyze_near_duplicate_components as component_analysis
+
+
+def digest(character: str) -> str:
+    """Return a valid, visually distinguishable SHA-256 fixture digest."""
+    return character * 64
+
+
+def phash_for_digest(value: str) -> str:
+    """Keep repeated endpoint fixtures consistent regardless of edge orientation."""
+    return f"{int(value[0], 16):016x}"
+
+
+def candidate(
+    candidate_id: str,
+    path_a: str,
+    sha_a: str,
+    class_a: str,
+    provenance_a: str,
+    path_b: str,
+    sha_b: str,
+    class_b: str,
+    provenance_b: str,
+    hamming_distance: int = 2,
+) -> dict[str, object]:
+    """Build a parsed Near Duplicate candidate fixture."""
+    return {
+        "pair_id": candidate_id,
+        "image_a_path": path_a,
+        "image_b_path": path_b,
+        "class_a": class_a,
+        "class_b": class_b,
+        "source_provenance_a": provenance_a,
+        "source_provenance_b": provenance_b,
+        "width_a": 128,
+        "height_a": 128,
+        "mode_a": "L",
+        "pixel_sha256_a": sha_a,
+        "phash_a": phash_for_digest(sha_a),
+        "width_b": 128,
+        "height_b": 128,
+        "mode_b": "L",
+        "pixel_sha256_b": sha_b,
+        "phash_b": phash_for_digest(sha_b),
+        "hamming_distance": hamming_distance,
+        "similarity": 1 - hamming_distance / 64,
+        "cross_class": class_a != class_b,
+        "source_provenance_cross_split": {provenance_a, provenance_b}
+        == {"Training", "Testing"},
+        "source_review_status": "candidate_requires_human_review",
+    }
+
+
+def exact_row(
+    group_id: str,
+    pixel_sha256: str,
+    group_size: int,
+    path: str,
+    class_name: str,
+    split: str,
+    *,
+    cross_class: bool = False,
+    train_test_leakage: bool = False,
+) -> dict[str, str]:
+    """Build one exact-duplicate CSV row fixture."""
+    return {
+        "group_id": group_id,
+        "pixel_sha256": pixel_sha256,
+        "group_size": str(group_size),
+        "path": path,
+        "split": split,
+        "class_name": class_name,
+        "width": "128",
+        "height": "128",
+        "mode": "L",
+        "file_size_bytes": "1024",
+        "cross_class": str(cross_class),
+        "train_test_leakage": str(train_test_leakage),
+        "review_status": "requires_human_review",
+    }
+
+
+class NearDuplicateComponentAnalysisTests(unittest.TestCase):
+    """Test component connectivity, canonicalization, priorities, and gallery safety."""
+
+    def empty_exact_registry(self) -> dict[str, object]:
+        return component_analysis.parse_exact_groups([])
+
+    def analyze(
+        self,
+        candidates: list[dict[str, object]],
+        exact_rows: list[dict[str, str]] | None = None,
+        *,
+        plan_by_path: dict[str, dict[str, object]] | None = None,
+        canonical_metadata: dict[str, dict[str, object]] | None = None,
+        plan_status: str = "unavailable",
+    ) -> tuple[dict[str, object], list[dict[str, object]]]:
+        registry = component_analysis.parse_exact_groups(exact_rows or [])
+        graph = component_analysis.build_graph(
+            candidates,
+            registry,
+            plan_by_path=plan_by_path,
+            canonical_metadata_by_path=canonical_metadata,
+        )
+        components = component_analysis.analyze_components(graph, plan_status)
+        component_analysis.validate_graph_integrity(graph, components, candidates)
+        return graph, components
+
+    def test_chain_edges_make_one_deterministic_component(self) -> None:
+        """A-B and B-C candidates form one component even without an A-C candidate."""
+        image_a = "Training/Alpha/a.jpg"
+        image_b = "Training/Alpha/b.jpg"
+        image_c = "Training/Alpha/c.jpg"
+        candidates = [
+            candidate("near_00001", image_a, digest("a"), "Alpha", "Training", image_b, digest("b"), "Alpha", "Training", 1),
+            candidate("near_00002", image_b, digest("b"), "Alpha", "Training", image_c, digest("c"), "Alpha", "Training", 3),
+        ]
+        graph, components = self.analyze(candidates)
+
+        self.assertEqual(len(components), 1)
+        component = components[0]
+        self.assertEqual(component["node_count"], 3)
+        self.assertEqual(component["canonical_group_count"], 3)
+        self.assertEqual(component["near_edge_count"], 2)
+        self.assertEqual(component["edge_count"], 2)
+        self.assertEqual(component["minimum_hamming_distance"], 1)
+        self.assertEqual(component["maximum_hamming_distance"], 3)
+        self.assertEqual(component["review_priority"], 4)
+        self.assertEqual(component["member_image_paths"], [image_a, image_b, image_c])
+        self.assertEqual(graph["raw_candidate_count"], 2)
+
+        shuffled_graph, shuffled_components = self.analyze(list(reversed(candidates)))
+        self.assertEqual(component["component_id"], shuffled_components[0]["component_id"])
+        self.assertEqual(graph["nodes"], shuffled_graph["nodes"])
+
+    def test_exact_group_members_expand_raw_nodes_but_not_canonical_counts(self) -> None:
+        """Noncanonical exact copies are visible but cannot inflate canonical metrics."""
+        image_a = "Training/Alpha/a.jpg"
+        image_a_copy = "Testing/Alpha/a_copy.jpg"
+        image_b = "Training/Alpha/b.jpg"
+        exact_rows = [
+            exact_row("exact_00001", digest("a"), 2, image_a, "Alpha", "Training", train_test_leakage=True),
+            exact_row("exact_00001", digest("a"), 2, image_a_copy, "Alpha", "Testing", train_test_leakage=True),
+        ]
+        candidates = [
+            candidate("near_00001", image_a, digest("a"), "Alpha", "Training", image_b, digest("b"), "Alpha", "Training")
+        ]
+        graph, components = self.analyze(candidates, exact_rows)
+        component = components[0]
+
+        self.assertEqual(graph["nodes"].keys(), {image_a, image_a_copy, image_b})
+        self.assertEqual(component["node_count"], 3)
+        self.assertEqual(component["canonical_group_count"], 2)
+        self.assertEqual(component["exact_logical_edge_count"], 1)
+        self.assertEqual(component["edge_count"], 2)
+        self.assertEqual(component["class_distribution"], {"Alpha": 2})
+        self.assertEqual(component["raw_class_distribution"], {"Alpha": 3})
+        self.assertEqual(
+            graph["nodes"][image_a]["raw_node_role"], "exact_duplicate_noncanonical"
+        )
+        self.assertEqual(
+            graph["nodes"][image_a_copy]["raw_node_role"], "canonical_representative"
+        )
+
+    def test_parallel_canonical_edges_are_normalized(self) -> None:
+        """Distinct raw copy pairs reduce to one canonical-group relationship."""
+        a_one = "Training/Alpha/a_one.jpg"
+        a_two = "Testing/Alpha/a_two.jpg"
+        b_one = "Training/Beta/b_one.jpg"
+        b_two = "Testing/Beta/b_two.jpg"
+        exact_rows = [
+            exact_row("exact_a", digest("a"), 2, a_one, "Alpha", "Training", train_test_leakage=True),
+            exact_row("exact_a", digest("a"), 2, a_two, "Alpha", "Testing", train_test_leakage=True),
+            exact_row("exact_b", digest("b"), 2, b_one, "Beta", "Training", train_test_leakage=True),
+            exact_row("exact_b", digest("b"), 2, b_two, "Beta", "Testing", train_test_leakage=True),
+        ]
+        candidates = [
+            candidate("near_00001", a_one, digest("a"), "Alpha", "Training", b_one, digest("b"), "Beta", "Training"),
+            candidate("near_00002", a_two, digest("a"), "Alpha", "Testing", b_two, digest("b"), "Beta", "Testing"),
+        ]
+        graph, components = self.analyze(candidates, exact_rows)
+
+        self.assertEqual(len(graph["near_edges"]), 2)
+        self.assertEqual(len(graph["canonical_near_edges"]), 1)
+        self.assertEqual(graph["canonical_group_duplicate_edge_count"], 1)
+        self.assertEqual(components[0]["canonical_near_edge_count"], 1)
+        self.assertEqual(components[0]["raw_candidate_count"], 2)
+
+    def test_repeated_raw_edge_is_normalized_and_all_candidate_ids_are_covered(self) -> None:
+        """Repeated raw paths retain both source candidate IDs but one graph edge."""
+        image_a = "Training/Alpha/a.jpg"
+        image_b = "Training/Alpha/b.jpg"
+        first = candidate("near_00001", image_a, digest("a"), "Alpha", "Training", image_b, digest("b"), "Alpha", "Training")
+        second = candidate("near_00002", image_b, digest("b"), "Alpha", "Training", image_a, digest("a"), "Alpha", "Training")
+        graph, components = self.analyze([first, second])
+
+        self.assertEqual(graph["raw_candidate_count"], 2)
+        self.assertEqual(len(graph["near_edges"]), 1)
+        self.assertEqual(graph["raw_duplicate_near_edge_count"], 1)
+        self.assertEqual(components[0]["near_edge_count"], 1)
+        self.assertEqual(components[0]["raw_candidate_count"], 2)
+        self.assertEqual(components[0]["near_edges"][0]["candidate_ids"], ["near_00001", "near_00002"])
+
+    def test_component_level_class_difference_can_lack_direct_cross_class_edge(self) -> None:
+        """Report class variation from an immutable cross-class exact group separately."""
+        image_a = "Training/Alpha/a.jpg"
+        image_a_copy = "Training/Beta/a_copy.jpg"
+        image_b = "Training/Alpha/b.jpg"
+        exact_rows = [
+            exact_row("exact_00001", digest("a"), 2, image_a, "Alpha", "Training", cross_class=True),
+            exact_row("exact_00001", digest("a"), 2, image_a_copy, "Beta", "Training", cross_class=True),
+        ]
+        candidates = [
+            candidate("near_00001", image_a, digest("a"), "Alpha", "Training", image_b, digest("b"), "Alpha", "Training")
+        ]
+        _, components = self.analyze(candidates, exact_rows)
+        component = components[0]
+
+        self.assertTrue(component["cross_class"])
+        self.assertEqual(component["cross_class_near_edge_count"], 0)
+        self.assertTrue(component["cross_class_without_direct_near_edge"])
+        self.assertEqual(component["review_priority"], 3)
+
+    def test_validated_plan_controls_cross_split_priority_and_direct_edge_flag(self) -> None:
+        """A proposed split conflict becomes P1 only with combined component evidence."""
+        image_a = "Training/Alpha/a.jpg"
+        image_b = "Testing/Beta/b.jpg"
+        sha_a = digest("a")
+        sha_b = digest("b")
+        candidates = [
+            candidate("near_00001", image_a, sha_a, "Alpha", "Training", image_b, sha_b, "Beta", "Testing")
+        ]
+        plan_by_path = {
+            image_a: {
+                "pixel_sha256": sha_a,
+                "class_name": "Alpha",
+                "source_provenance": "Training",
+                "group_id": f"singleton_{sha_a}",
+                "proposed_split": "Train",
+            },
+            image_b: {
+                "pixel_sha256": sha_b,
+                "class_name": "Beta",
+                "source_provenance": "Testing",
+                "group_id": f"singleton_{sha_b}",
+                "proposed_split": "Test",
+            },
+        }
+        canonical_metadata = {
+            image_a: {"canonical_source_path": image_a, "is_canonical": True},
+            image_b: {"canonical_source_path": image_b, "is_canonical": True},
+        }
+        _, components = self.analyze(
+            candidates,
+            plan_by_path=plan_by_path,
+            canonical_metadata=canonical_metadata,
+            plan_status="validated",
+        )
+        component = components[0]
+
+        self.assertTrue(component["cross_class"])
+        self.assertTrue(component["cross_split"])
+        self.assertTrue(component["has_cross_split_near_edge"])
+        self.assertEqual(component["cross_split_near_edge_count"], 1)
+        self.assertEqual(component["review_priority"], 1)
+        self.assertEqual(component["proposed_split_distribution"], {"Test": 1, "Train": 1})
+
+    def test_html_payload_escapes_component_data_and_relative_urls_resolve(self) -> None:
+        """Gallery embeds untrusted path text safely and keeps SageMaker-relative URLs."""
+        image_a = "Training/Alpha/near_</script>.jpg"
+        image_b = "Training/Alpha/regular image.jpg"
+        candidates = [
+            candidate("near_00001", image_a, digest("a"), "Alpha", "Training", image_b, digest("b"), "Alpha", "Training")
+        ]
+        graph, components = self.analyze(candidates)
+        records = component_analysis.html_components(components, {})
+        page = component_analysis.render_html(
+            records,
+            {
+                "component_count": 1,
+                "raw_graph_node_count": 2,
+                "canonical_group_count": 2,
+                "raw_near_candidate_count": 1,
+                "candidate_search_complete": True,
+                "plan_enrichment_status": "unavailable",
+            },
+            20,
+        )
+
+        self.assertIn("near_<\\/script>.jpg", page)
+        self.assertNotIn("innerHTML", page)
+        self.assertIn('src="figures/near_duplicate_graph_overview.png"', page)
+        self.assertEqual(
+            component_analysis.image_url(image_b),
+            "../data/raw/classification/Training/Alpha/regular%20image.jpg",
+        )
+        relative_validation = component_analysis.validate_html_relative_paths(
+            graph["nodes"].values()
+        )
+        self.assertEqual(relative_validation["status"], "passed")
+        self.assertEqual(relative_validation["checked_mri_node_urls"], 2)
+
+    def test_component_csv_has_required_summary_and_member_fields(self) -> None:
+        """CSV rows expose the requested summary columns and unambiguous member paths."""
+        image_a = "Training/Alpha/a.jpg"
+        image_b = "Training/Alpha/b.jpg"
+        _, components = self.analyze(
+            [candidate("near_00001", image_a, digest("a"), "Alpha", "Training", image_b, digest("b"), "Alpha", "Training")]
+        )
+        row = component_analysis.component_csv_rows(components)[0]
+        fields = component_analysis.component_csv_fieldnames()
+
+        for required in (
+            "component_id",
+            "node_count",
+            "canonical_group_count",
+            "edge_count",
+            "class_distribution",
+            "proposed_split_distribution",
+            "cross_class",
+            "cross_split",
+            "minimum_hamming_distance",
+            "maximum_hamming_distance",
+            "review_priority",
+            "member_image_paths",
+        ):
+            self.assertIn(required, fields)
+            self.assertIn(required, row)
+        self.assertEqual(json.loads(row["member_image_paths"]), [image_a, image_b])
+        report_record = component_analysis.component_report_records(components)[0]
+        self.assertEqual(report_record["member_images"][0]["pixel_sha256"], digest("a"))
+        self.assertEqual(report_record["near_duplicate_edges"][0]["candidate_ids"], ["near_00001"])
+
+    def test_high_resolution_png_figures_are_created_for_synthetic_component(self) -> None:
+        """All required visualizations render as PNGs from a synthetic graph."""
+        image_a = "Training/Alpha/a.jpg"
+        image_b = "Testing/Beta/b.jpg"
+        _, components = self.analyze(
+            [
+                candidate(
+                    "near_00001",
+                    image_a,
+                    digest("a"),
+                    "Alpha",
+                    "Training",
+                    image_b,
+                    digest("b"),
+                    "Beta",
+                    "Testing",
+                )
+            ]
+        )
+        with TemporaryDirectory() as temporary_directory:
+            temporary_path = Path(temporary_directory)
+            figure_paths = {
+                name: temporary_path / f"{name}.png"
+                for name in component_analysis.FIGURE_PATHS
+            }
+            with patch.object(component_analysis, "FIGURE_PATHS", figure_paths):
+                generated = component_analysis.create_figures(components, max_network_components=3)
+            self.assertEqual(set(generated), set(figure_paths))
+            for path in figure_paths.values():
+                self.assertTrue(path.is_file())
+                self.assertEqual(path.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
