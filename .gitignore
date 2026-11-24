@@ -94,6 +94,9 @@ reports/near_duplicate_review_report.json
 reports/data_integrity_summary.json
 reports/data_integrity_review_decisions.csv
 
+# Generated Leakage-Safe Split v2 candidate artifacts
+reports/split_v2*/
+
 runs/
 logs/
 metrics/
