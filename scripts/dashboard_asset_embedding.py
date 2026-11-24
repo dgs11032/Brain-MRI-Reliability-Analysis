@@ -137,7 +137,13 @@ def thumbnail_jpeg_bytes(path: Path, options: EmbeddingOptions) -> tuple[bytes, 
                 source = ImageOps.exif_transpose(opened)
                 source.load()
                 source = source.copy()
-    except (UnidentifiedImageError, OSError, ValueError, Warning):
+    except (
+        UnidentifiedImageError,
+        OSError,
+        ValueError,
+        Warning,
+        Image.DecompressionBombError,
+    ):
         return None
 
     max_width = options.thumbnail_max_width
@@ -179,6 +185,37 @@ def thumbnail_jpeg_bytes(path: Path, options: EmbeddingOptions) -> tuple[bytes, 
 def unavailable_asset(reason: str) -> JsonDict:
     """Return the compact status shape consumed by HTML gallery placeholders."""
     return {"status": "unavailable", "reason": reason}
+
+
+def verified_png_figure_bytes(path: Path, options: EmbeddingOptions) -> tuple[bytes | None, str]:
+    """Read a PNG figure only after bounding decoded pixels and validating its format.
+
+    Figure byte limits alone are insufficient because a highly compressed PNG can expand
+    to an excessive browser bitmap. The function returns a compact reason rather than
+    raising so an individual unsafe figure becomes an explicit dashboard placeholder.
+    """
+    from PIL import Image, UnidentifiedImageError
+
+    Image.MAX_IMAGE_PIXELS = options.max_image_pixels
+    try:
+        if path.stat().st_size > options.max_figure_bytes:
+            return None, "figure_byte_limit_exceeded"
+        content = path.read_bytes()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(content)) as figure:
+                if figure.format != "PNG" or figure.width * figure.height > options.max_image_pixels:
+                    return None, "invalid_or_oversized_png_figure"
+                figure.verify()
+    except (
+        UnidentifiedImageError,
+        OSError,
+        ValueError,
+        Warning,
+        Image.DecompressionBombError,
+    ):
+        return None, "invalid_or_oversized_png_figure"
+    return content, ""
 
 
 def prepare_embedded_assets(
@@ -241,10 +278,9 @@ def prepare_embedded_assets(
             figure_assets[reference] = unavailable_asset("missing_or_unsafe_figure")
             metrics["figure_unavailable_count"] += 1
             continue
-        try:
-            content = path.read_bytes()
-        except OSError:
-            figure_assets[reference] = unavailable_asset("unreadable_figure")
+        content, reason = verified_png_figure_bytes(path, options)
+        if content is None:
+            figure_assets[reference] = unavailable_asset(reason)
             metrics["figure_unavailable_count"] += 1
             continue
         if (

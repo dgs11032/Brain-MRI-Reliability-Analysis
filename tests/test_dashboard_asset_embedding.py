@@ -150,6 +150,33 @@ class DashboardAssetEmbeddingTests(unittest.TestCase):
         for reference in ("figures/report.json", "../figures/chart.png", "chart.png"):
             with self.assertRaises(embedding.AssetEmbeddingError):
                 embedding.figure_reference_path(reference)
+    def test_figure_embedding_rejects_malformed_or_oversized_decoded_pngs(self) -> None:
+        """Compressed or malformed figure files cannot bypass the decoded-pixel browser bound."""
+        with TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            data_root, figures_root, _, _, _ = self.make_fixture_roots(directory)
+            (figures_root / "malformed.png").write_bytes(b"not a png")
+            Image.new("RGB", (120, 120), color="purple").save(
+                figures_root / "oversized.png", format="PNG", optimize=True
+            )
+            assets = embedding.prepare_embedded_assets(
+                data_root=data_root,
+                figures_root=figures_root,
+                image_paths=[],
+                figure_references=["figures/malformed.png", "figures/oversized.png"],
+                options=embedding.EmbeddingOptions(
+                    max_figure_bytes=100_000,
+                    max_total_bytes=100_000,
+                    max_image_pixels=1_000,
+                ),
+            )
+
+            self.assertEqual(assets["figures"]["figures/malformed.png"]["status"], "unavailable")
+            self.assertEqual(assets["figures"]["figures/oversized.png"]["status"], "unavailable")
+            self.assertEqual(
+                assets["figures"]["figures/oversized.png"]["reason"],
+                "invalid_or_oversized_png_figure",
+            )
 
 
 if __name__ == "__main__":

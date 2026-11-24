@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import csv
+import json
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
 import sys
+
+from PIL import Image
 
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
@@ -474,6 +479,110 @@ class LeakageSafeSplitV2Tests(unittest.TestCase):
 
             self.assertEqual(list(destination.iterdir()), [])
             self.assertTrue((staging / "candidate_generation_report.json").is_file())
+    def test_comparison_html_refresh_embeds_charts_without_rewriting_evidence(self) -> None:
+        """Comparison refresh replaces only HTML and embeds chart PNGs as Data URIs."""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            figures = root / "figures"
+            figures.mkdir()
+            for reference in split_v2.COMPARISON_FIGURE_REFERENCES:
+                Image.new("RGB", (40, 30), color="navy").save(
+                    figures / reference.split("/", 1)[1], format="PNG"
+                )
+            comparison = {
+                "schema_version": "2.0",
+                "candidate_version": split_v2.CANDIDATE_VERSION,
+                "candidate_status": split_v2.CANDIDATE_STATUS,
+                "strategy_selection": {"selected": None, "activation_performed": False},
+                "input_provenance": {},
+                "source_artifact_immutability": {
+                    "before": {"tree_sha256": "a" * 64},
+                    "after": {"tree_sha256": "a" * 64},
+                    "status": "passed",
+                },
+                "reference_existing_validated_split": {},
+                "strategy_a": {},
+                "strategy_b": {},
+            }
+            rows = [
+                {
+                    "metric": "weighted_unresolved_cross_split_risk",
+                    split_v2.REFERENCE_LABEL: "1000",
+                    split_v2.STRATEGY_A: "1000",
+                    split_v2.STRATEGY_B: "100",
+                }
+            ]
+            html_path = root / "comparison.html"
+            json_path = root / "comparison.json"
+            csv_path = root / "comparison.csv"
+            json_path.write_text(json.dumps(comparison) + "\n", encoding="utf-8")
+            with csv_path.open("w", encoding="utf-8", newline="") as output:
+                writer = csv.DictWriter(
+                    output,
+                    fieldnames=["metric", split_v2.REFERENCE_LABEL, split_v2.STRATEGY_A, split_v2.STRATEGY_B],
+                )
+                writer.writeheader()
+                writer.writerows(rows)
+            html_path.write_text(split_v2.render_comparison_html(comparison, rows), encoding="utf-8")
+            json_before = json_path.read_bytes()
+            csv_before = csv_path.read_bytes()
+            figure_before = (figures / "class_balance_comparison.png").read_bytes()
+
+            result = split_v2.refresh_comparison_html(
+                html_path,
+                json_path,
+                csv_path,
+                figures,
+                split_v2.asset_embedding.EmbeddingOptions(max_total_bytes=1_000_000),
+            )
+
+            self.assertEqual(json_path.read_bytes(), json_before)
+            self.assertEqual(csv_path.read_bytes(), csv_before)
+            self.assertEqual((figures / "class_balance_comparison.png").read_bytes(), figure_before)
+            self.assertIn("data:image/png;base64,", html_path.read_text(encoding="utf-8"))
+            self.assertEqual(result["figure_embedded_count"], 2)
+    def test_comparison_refresh_rejects_mixed_bundle_json_or_csv_paths(self) -> None:
+        """A comparison refresh cannot combine same-schema evidence from another bundle."""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            output = root / "reports" / "split_v2"
+            output.mkdir(parents=True)
+            (output / "comparison.html").write_text("html", encoding="utf-8")
+            (output / "comparison.json").write_text("{}", encoding="utf-8")
+            (output / "comparison.csv").write_text("metric\n", encoding="utf-8")
+            (output / "figures").mkdir()
+            other_json = root / "other.json"
+            other_json.write_text("{}", encoding="utf-8")
+            args = SimpleNamespace(
+                output_dir=output,
+                comparison_html=None,
+                comparison_json=other_json,
+                comparison_csv=None,
+            )
+            with patch.object(
+                split_v2, "resolve_project_path", side_effect=lambda path, **_: Path(path)
+            ), patch.object(split_v2, "is_within", return_value=True):
+                with self.assertRaises(split_v2.SplitV2InputError):
+                    split_v2.comparison_paths_from_args(args)
+    def test_comparison_refresh_rejects_symlinked_bundle_artifacts_before_resolution(self) -> None:
+        """A lexical symlink cannot redirect the sole HTML write outside its chosen bundle."""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            output = root / "reports" / "split_v2"
+            output.mkdir(parents=True)
+            target = root / "reports" / "other" / "comparison.html"
+            target.parent.mkdir(parents=True)
+            target.write_text("target", encoding="utf-8")
+            (output / "comparison.html").symlink_to(target)
+            args = SimpleNamespace(
+                output_dir=output,
+                comparison_html=None,
+                comparison_json=None,
+                comparison_csv=None,
+            )
+            with patch.object(split_v2, "PROJECT_ROOT", root):
+                with self.assertRaises(split_v2.SplitV2InputError):
+                    split_v2.comparison_paths_from_args(args)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+import dashboard_asset_embedding as asset_embedding
 import data_integrity_review as integrity
 import generate_near_duplicate_review as near_review
 import plan_group_stratified_split as planner
@@ -57,6 +58,13 @@ REFERENCE_PLANNED_CROSS_SPLIT_REVIEW_PATH = (
     REPORTS_DIR / "near_duplicate_planned_cross_split_review.csv"
 )
 DEFAULT_OUTPUT_DIR = REPORTS_DIR / "split_v2"
+COMPARISON_HTML_NAME = "comparison.html"
+COMPARISON_JSON_NAME = "comparison.json"
+COMPARISON_CSV_NAME = "comparison.csv"
+COMPARISON_FIGURE_REFERENCES = (
+    "figures/class_balance_comparison.png",
+    "figures/leakage_risk_comparison.png",
+)
 
 CANDIDATE_VERSION = "leakage-safe-split-v2"
 CANDIDATE_STATUS = "candidate_not_activated_requires_explicit_approval"
@@ -208,6 +216,26 @@ def resolve_project_path(path: Path, *, must_exist: bool, directory: bool = Fals
     return resolved
 
 
+def reject_symlink_components(path: Path) -> None:
+    """Reject any existing lexical path component before a refresh resolves a write target."""
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = PROJECT_ROOT / candidate
+    lexical = candidate.absolute()
+    try:
+        relative = lexical.relative_to(PROJECT_ROOT.resolve())
+    except ValueError as exception:
+        raise SplitV2InputError(f"Path is outside the project: {path}") from exception
+    cursor = PROJECT_ROOT.resolve()
+    for part in relative.parts:
+        cursor = cursor / part
+        try:
+            if cursor.is_symlink():
+                raise SplitV2InputError(f"Refresh paths must not traverse a symlink: {path}")
+        except OSError as exception:
+            raise SplitV2InputError(f"Cannot inspect refresh path safely: {path}") from exception
+
+
 def ensure_sagemaker_runtime() -> None:
     """Apply the established SageMaker boundary before real candidate generation."""
     planner.ensure_sagemaker_runtime()
@@ -268,9 +296,103 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="Maximum deterministic compatible swaps considered for one direct pair side.",
     )
     parser.add_argument(
+        "--refresh-comparison-html-only",
+        action="store_true",
+        help=(
+            "Refresh only an existing v2 comparison HTML with bounded embedded chart Data URIs. "
+            "CSV, JSON, PNG, manifests, decisions, and source images remain unchanged."
+        ),
+    )
+    parser.add_argument(
+        "--comparison-html",
+        type=Path,
+        default=None,
+        help="Existing comparison HTML to refresh; defaults below --output-dir.",
+    )
+    parser.add_argument(
+        "--comparison-json",
+        type=Path,
+        default=None,
+        help="Read-only comparison JSON used for an HTML-only refresh.",
+    )
+    parser.add_argument(
+        "--comparison-csv",
+        type=Path,
+        default=None,
+        help="Read-only comparison CSV used for an HTML-only refresh.",
+    )
+    parser.add_argument(
+        "--max-embedded-figure-bytes",
+        type=int,
+        default=asset_embedding.DEFAULT_MAX_FIGURE_BYTES,
+    )
+    parser.add_argument(
+        "--max-embedded-total-bytes",
+        type=int,
+        default=asset_embedding.DEFAULT_MAX_EMBEDDED_TOTAL_BYTES,
+    )
+    parser.add_argument(
+        "--max-image-pixels",
+        type=int,
+        default=asset_embedding.DEFAULT_MAX_IMAGE_PIXELS,
+    )
+    parser.add_argument(
         "--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO"
     )
     return parser.parse_args(argv)
+
+
+def comparison_embedding_options(args: argparse.Namespace) -> asset_embedding.EmbeddingOptions:
+    """Build bounded, figure-only embedding options for the v2 comparison page."""
+    options = asset_embedding.EmbeddingOptions(
+        max_figure_bytes=args.max_embedded_figure_bytes,
+        max_total_bytes=args.max_embedded_total_bytes,
+        max_image_pixels=args.max_image_pixels,
+    )
+    try:
+        options.validate()
+    except asset_embedding.AssetEmbeddingError as exception:
+        raise SplitV2InputError(f"Invalid comparison HTML embedding options: {exception}") from exception
+    return options
+
+
+def comparison_paths_from_args(args: argparse.Namespace) -> tuple[Path, Path, Path, Path]:
+    """Resolve one coherent v2 comparison bundle for a safe HTML-only refresh.
+
+    A refresh never mixes a same-schema CSV or JSON from another candidate directory.
+    Optional path flags exist only to reject accidental mismatches with clear diagnostics.
+    """
+    reject_symlink_components(args.output_dir)
+    raw_output_dir = Path(args.output_dir).expanduser()
+    if not raw_output_dir.is_absolute():
+        raw_output_dir = PROJECT_ROOT / raw_output_dir
+    raw_expected_html = raw_output_dir / COMPARISON_HTML_NAME
+    raw_expected_json = raw_output_dir / COMPARISON_JSON_NAME
+    raw_expected_csv = raw_output_dir / COMPARISON_CSV_NAME
+    for path in (raw_expected_html, raw_expected_json, raw_expected_csv, raw_output_dir / "figures"):
+        reject_symlink_components(path)
+    for optional_path in (args.comparison_html, args.comparison_json, args.comparison_csv):
+        if optional_path is not None:
+            reject_symlink_components(optional_path)
+    output_dir = resolve_project_path(args.output_dir, must_exist=True, directory=True)
+    expected_html = output_dir / COMPARISON_HTML_NAME
+    expected_json = output_dir / COMPARISON_JSON_NAME
+    expected_csv = output_dir / COMPARISON_CSV_NAME
+    if args.comparison_html is not None and resolve_project_path(args.comparison_html, must_exist=True) != expected_html:
+        raise SplitV2InputError("--comparison-html must be comparison.html below --output-dir.")
+    if args.comparison_json is not None and resolve_project_path(args.comparison_json, must_exist=True) != expected_json:
+        raise SplitV2InputError("--comparison-json must be comparison.json below --output-dir.")
+    if args.comparison_csv is not None and resolve_project_path(args.comparison_csv, must_exist=True) != expected_csv:
+        raise SplitV2InputError("--comparison-csv must be comparison.csv below --output-dir.")
+    html_path = resolve_project_path(expected_html, must_exist=True)
+    json_path = resolve_project_path(expected_json, must_exist=True)
+    csv_path = resolve_project_path(expected_csv, must_exist=True)
+    figures_dir = resolve_project_path(output_dir / "figures", must_exist=True, directory=True)
+    if not all(is_within(REPORTS_DIR, path) for path in (output_dir, html_path, json_path, csv_path, figures_dir)):
+        raise SplitV2InputError("Comparison refresh inputs must remain below reports/.")
+    if any(path.is_symlink() for path in (html_path, json_path, csv_path)):
+        raise SplitV2InputError("Comparison refresh inputs must be regular non-symlink files.")
+    return output_dir, html_path, json_path, csv_path
 
 
 def validate_arguments(args: argparse.Namespace) -> JsonDict:
@@ -2083,8 +2205,22 @@ def _html_table(headers: Sequence[str], rows: Iterable[Sequence[Any]]) -> str:
     return f"<table><thead><tr>{header_html}</tr></thead><tbody>{body_html}</tbody></table>"
 
 
-def render_comparison_html(comparison: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> str:
-    """Render a concise review report that explicitly withholds automatic selection."""
+def render_comparison_html(
+    comparison: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    embedded_assets: Mapping[str, Any] | None = None,
+) -> str:
+    """Render a self-contained comparison page with embedded chart Data URIs.
+
+    The figure anchors remain available as optional original-file links, but visible chart
+    pixels come only from bounded Data URIs. This avoids JupyterLab blob-iframe requests
+    to the source PNG paths.
+    """
+    embedded_assets = embedded_assets or {
+        "figures": {},
+        "images": {},
+        "metrics": {"status": "not_embedded"},
+    }
     summary_rows = [
         (
             row["metric"],
@@ -2113,22 +2249,33 @@ def render_comparison_html(comparison: Mapping[str, Any], rows: Sequence[Mapping
     source_immutability = require_mapping(
         comparison.get("source_artifact_immutability"), "source artifact immutability"
     )
+    payload = {
+        "comparison": dict(comparison),
+        "rows": [dict(row) for row in rows],
+        "embeddedFigures": embedded_assets["figures"],
+        "assetEmbedding": embedded_assets["metrics"],
+    }
+    embedded_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
     return f"""<!doctype html>
 <html lang=\"en\">
 <head>
 <meta charset=\"utf-8\">
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+{near_review.dashboard_document_base_markup()}
 <title>NeuroScope AI Leakage-Safe Split v2</title>
 <style>
-body {{ font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif; color: #172033; margin: 2rem auto; max-width: 1180px; line-height: 1.45; padding: 0 1rem; }}
+body {{ font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif; color: #172033; margin: 2rem auto; max-width: 1180px; line-height: 1.45; padding: 0 1rem; background:#f7fafc; }}
 h1, h2 {{ color: #122447; }}
-.notice {{ border-left: 5px solid #b45309; background: #fff7ed; padding: 1rem; }}
+.notice {{ border-left: 5px solid #b45309; background: #fff7ed; padding: 1rem; border-radius:6px; }}
 .safe {{ border-left: 5px solid #0f766e; background: #ecfdf5; padding: 1rem; }}
-table {{ width: 100%; border-collapse: collapse; margin: 1rem 0 2rem; font-size: .92rem; }}
+table {{ width: 100%; border-collapse: collapse; margin: 1rem 0 2rem; font-size: .92rem; background:white; }}
 th, td {{ border: 1px solid #cbd5e1; padding: .55rem; text-align: left; vertical-align: top; }}
 th {{ background: #e2e8f0; }}
-img {{ max-width: 100%; height: auto; border: 1px solid #cbd5e1; margin: .5rem 0 1.5rem; }}
-code {{ background: #f1f5f9; padding: .12rem .25rem; }}
+.chartGrid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); gap:16px; margin:1rem 0 2rem; }}
+.chartGrid figure {{ margin:0; padding:10px; background:white; border:1px solid #cbd5e1; border-radius:8px; }}
+.chartGrid img {{ display:block; width:100%; height:300px; object-fit:contain; background:#fbfdff; }}
+.chartUnavailable {{ min-height:300px; display:grid; place-items:center; color:#64748b; background:#fbfdff; text-align:center; padding:1rem; }}
+code {{ background: #f1f5f9; padding: .12rem .25rem; overflow-wrap:anywhere; }}
 </style>
 </head>
 <body>
@@ -2137,10 +2284,11 @@ code {{ background: #f1f5f9; padding: .12rem .25rem; }}
 <p>Version: <code>{html.escape(str(comparison.get('candidate_version')))}</code>. Fixed seed: <code>{html.escape(str(comparison.get('seed')))}</code>.</p>
 <h2>Comparison</h2>
 {_html_table(['Metric', 'Existing validated split', 'Strategy A', 'Strategy B'], summary_rows)}
-<h2>Class balance</h2>
-<img src=\"figures/class_balance_comparison.png\" alt=\"Class balance comparison\">
-<h2>Direct unresolved leakage risk</h2>
-<img src=\"figures/leakage_risk_comparison.png\" alt=\"Leakage risk comparison\">
+<h2>Embedded evidence charts</h2>
+<div class=\"chartGrid\">
+<figure data-figure-reference=\"figures/class_balance_comparison.png\"><a href=\"figures/class_balance_comparison.png\" target=\"_blank\" rel=\"noopener\"><div class=\"chartUnavailable\" data-chart-asset role=\"img\" aria-label=\"Class balance comparison\">Embedded chart unavailable.</div></a><figcaption>Class balance</figcaption></figure>
+<figure data-figure-reference=\"figures/leakage_risk_comparison.png\"><a href=\"figures/leakage_risk_comparison.png\" target=\"_blank\" rel=\"noopener\"><div class=\"chartUnavailable\" data-chart-asset role=\"img\" aria-label=\"Direct unresolved leakage risk comparison\">Embedded chart unavailable.</div></a><figcaption>Direct unresolved leakage risk</figcaption></figure>
+</div>
 <h2>Strategy interpretation</h2>
 <ul>
 <li><strong>Strategy A:</strong> group-based allocation using exact decoded-pixel groups and only direct human-confirmed same-image co-assignment constraints. Unresolved pHash pairs are measured only.</li>
@@ -2155,9 +2303,170 @@ code {{ background: #f1f5f9; padding: .12rem .25rem; }}
 <li>Source immutability status: <strong>{html.escape(str(source_immutability.get('status')))}</strong></li>
 </ul>
 <p>Review the per-strategy manifests, validation reports, direct-risk CSVs, confirmed-constraint CSVs, and cross-class review CSVs before explicitly approving any future activation.</p>
+<script id=\"split-v2-comparison-data\" type=\"application/json\">{embedded_json}</script>
+<script>
+(() => {{
+  const data = JSON.parse(document.getElementById('split-v2-comparison-data').textContent);
+  const assetUrl = (value) => new URL(value, document.baseURI).href;
+  document.querySelectorAll('[data-figure-reference]').forEach((figure) => {{
+    const reference = figure.dataset.figureReference;
+    const anchor = figure.querySelector('a');
+    const holder = figure.querySelector('[data-chart-asset]');
+    const asset = data.embeddedFigures[reference];
+    if (anchor) anchor.href = assetUrl(reference);
+    if (!holder) return;
+    if (asset && asset.status === 'embedded') {{
+      const image = document.createElement('img');
+      image.src = asset.data_uri;
+      image.alt = holder.getAttribute('aria-label') || 'Embedded comparison chart';
+      holder.replaceWith(image);
+    }} else {{
+      holder.textContent = `Embedded chart unavailable: ${{asset && asset.reason ? asset.reason : 'not_embedded'}}`;
+    }}
+  }});
+}})();
+</script>
 </body>
 </html>
 """
+
+
+def prepare_comparison_embedded_assets(
+    figures_root: Path, options: asset_embedding.EmbeddingOptions
+) -> JsonDict:
+    """Embed only the comparison's trusted candidate figures under a fixed budget."""
+    try:
+        return asset_embedding.prepare_embedded_assets(
+            data_root=figures_root / "__no_source_images__",
+            figures_root=figures_root,
+            image_paths=(),
+            figure_references=COMPARISON_FIGURE_REFERENCES,
+            options=options,
+        )
+    except asset_embedding.AssetEmbeddingError as exception:
+        raise SplitV2InputError(f"Could not embed comparison figures: {exception}") from exception
+
+
+def read_comparison_csv(path: Path) -> list[JsonDict]:
+    """Read the immutable comparison CSV with its exact stable column schema."""
+    expected = ["metric", REFERENCE_LABEL, STRATEGY_A, STRATEGY_B]
+    if path.is_symlink() or not path.is_file():
+        raise SplitV2InputError(f"Comparison CSV must be a regular file: {path}")
+    with path.open("r", encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source)
+        if reader.fieldnames != expected:
+            raise SplitV2InputError("Comparison CSV columns do not match the v2 comparison schema.")
+        rows: list[JsonDict] = []
+        seen_metrics: set[str] = set()
+        for row_number, row in enumerate(reader, start=2):
+            if None in row:
+                raise SplitV2InputError(f"Comparison CSV row {row_number} has extra fields.")
+            metric = (row.get("metric") or "").strip()
+            if not metric or metric in seen_metrics:
+                raise SplitV2InputError(f"Comparison CSV row {row_number} has an invalid metric.")
+            seen_metrics.add(metric)
+            rows.append({field: row.get(field, "") for field in expected})
+    return rows
+
+
+def validate_comparison_payload(payload: Mapping[str, Any]) -> None:
+    """Check the non-activation and schema facts needed for a safe HTML refresh."""
+    if payload.get("schema_version") != "2.0":
+        raise SplitV2InputError("comparison.json must use schema_version 2.0.")
+    if payload.get("candidate_version") != CANDIDATE_VERSION:
+        raise SplitV2InputError("comparison.json is not a Leakage-Safe Split v2 report.")
+    selection = require_mapping(payload.get("strategy_selection"), "comparison strategy_selection")
+    if selection.get("selected") is not None or selection.get("activation_performed") is not False:
+        raise SplitV2InputError("Comparison report no longer represents a non-activated candidate.")
+    for key in ("reference_existing_validated_split", "strategy_a", "strategy_b"):
+        require_mapping(payload.get(key), f"comparison.{key}")
+
+
+def comparison_refresh_input_snapshot(
+    comparison_json_path: Path, comparison_csv_path: Path, figures_root: Path
+) -> JsonDict:
+    """Capture the complete immutable input set for one comparison HTML refresh."""
+    if figures_root.is_symlink() or not figures_root.is_dir():
+        raise SplitV2InputError(f"Comparison figures root must be a regular directory: {figures_root}")
+    paths = {
+        "comparison_json": comparison_json_path,
+        "comparison_csv": comparison_csv_path,
+    }
+    for reference in COMPARISON_FIGURE_REFERENCES:
+        figure = figures_root / asset_embedding.figure_reference_path(reference)
+        paths[reference] = figure
+    return {key: artifact_metadata(path) for key, path in paths.items()}
+
+
+def preserve_comparison_figure_bytes_or_fail(
+    previous_payload: Mapping[str, Any], refreshed_assets: Mapping[str, Any]
+) -> None:
+    """Keep an HTML-only comparison refresh from silently changing embedded chart evidence."""
+    previous = previous_payload.get("embeddedFigures", {})
+    refreshed = refreshed_assets.get("figures", {})
+    if not isinstance(previous, Mapping) or not isinstance(refreshed, Mapping):
+        raise SplitV2InputError("Existing comparison HTML has invalid embedded figure metadata.")
+    for reference, previous_asset in previous.items():
+        if not isinstance(previous_asset, Mapping) or previous_asset.get("status") != "embedded":
+            continue
+        current_asset = refreshed.get(reference)
+        if (
+            not isinstance(current_asset, Mapping)
+            or current_asset.get("status") != "embedded"
+            or current_asset.get("data_uri") != previous_asset.get("data_uri")
+        ):
+            raise SplitV2InputError(
+                "Comparison figure bytes differ from existing embedded evidence; create a new "
+                "versioned candidate report instead of refreshing this HTML."
+            )
+
+
+def refresh_comparison_html(
+    html_path: Path,
+    comparison_json_path: Path,
+    comparison_csv_path: Path,
+    figures_root: Path,
+    options: asset_embedding.EmbeddingOptions,
+) -> JsonDict:
+    """Refresh only comparison.html while retaining all immutable v2 evidence files."""
+    if html_path.is_symlink() or not html_path.is_file():
+        raise SplitV2InputError(f"Comparison HTML must be a regular file: {html_path}")
+    expected_html_sha256 = sha256_file(html_path)
+    input_before = comparison_refresh_input_snapshot(
+        comparison_json_path, comparison_csv_path, figures_root
+    )
+    previous_payload: JsonDict | None
+    try:
+        previous_payload = near_review.read_embedded_dashboard_payload(
+            html_path, "split-v2-comparison-data"
+        )
+    except near_review.ReviewInputError:
+        # Existing v2 reports predate the embedded payload. They can be upgraded once from
+        # immutable comparison JSON/CSV without trusting executable HTML content.
+        previous_payload = None
+    comparison = read_json_object(comparison_json_path, "comparison.json")
+    validate_comparison_payload(comparison)
+    rows = read_comparison_csv(comparison_csv_path)
+    assets = prepare_comparison_embedded_assets(figures_root, options)
+    if previous_payload is not None:
+        near_review.preserve_previously_embedded_assets_or_fail(previous_payload, assets)
+        preserve_comparison_figure_bytes_or_fail(previous_payload, assets)
+    if sha256_file(html_path) != expected_html_sha256:
+        raise SplitV2InputError("Comparison HTML changed while refresh inputs were read.")
+    if comparison_refresh_input_snapshot(comparison_json_path, comparison_csv_path, figures_root) != input_before:
+        raise SplitV2InputError("Comparison JSON, CSV, or figures changed while refresh inputs were read.")
+    near_review.write_refreshed_html_if_unchanged(
+        html_path,
+        render_comparison_html(comparison, rows, assets),
+        expected_html_sha256,
+    )
+    return {
+        **assets["metrics"],
+        "html_path": project_relative(html_path),
+        "comparison_json_sha256": input_before["comparison_json"]["sha256"],
+        "comparison_csv_sha256": input_before["comparison_csv"]["sha256"],
+        "input_snapshot": input_before,
+    }
 
 
 def create_figures(
@@ -2523,13 +2832,20 @@ def write_candidate_bundle(
             "strategy_a": "strategy_a",
             "strategy_b": "strategy_b",
         }
+        comparison_assets = prepare_comparison_embedded_assets(
+            staging / "figures", asset_embedding.EmbeddingOptions()
+        )
+        comparison["html_asset_embedding"] = comparison_assets["metrics"]
         csv_write(
-            staging / "comparison.csv",
+            staging / COMPARISON_CSV_NAME,
             ["metric", REFERENCE_LABEL, STRATEGY_A, STRATEGY_B],
             comparison_csv,
         )
-        json_write(staging / "comparison.json", comparison)
-        text_write(staging / "comparison.html", render_comparison_html(comparison, comparison_csv))
+        json_write(staging / COMPARISON_JSON_NAME, comparison)
+        text_write(
+            staging / COMPARISON_HTML_NAME,
+            render_comparison_html(comparison, comparison_csv, comparison_assets),
+        )
         json_write(
             staging / "candidate_generation_report.json",
             {
@@ -2773,6 +3089,24 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging(args.log_level)
     try:
         ensure_sagemaker_runtime()
+        if args.refresh_comparison_html_only:
+            output_dir, html_path, comparison_json_path, comparison_csv_path = (
+                comparison_paths_from_args(args)
+            )
+            summary = refresh_comparison_html(
+                html_path,
+                comparison_json_path,
+                comparison_csv_path,
+                output_dir / "figures",
+                comparison_embedding_options(args),
+            )
+            print("Leakage-Safe Split v2 comparison HTML refreshed")
+            print(f"HTML: {html_path}")
+            print(
+                "Embedded figures / unavailable figures: "
+                f"{summary['figure_embedded_count']} / {summary['figure_unavailable_count']}"
+            )
+            return 0
         paths = validate_arguments(args)
         payload = generate_candidate(paths, args)
     except (
