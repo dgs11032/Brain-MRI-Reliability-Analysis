@@ -24,6 +24,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 from urllib.parse import quote
 
+import dashboard_asset_embedding as asset_embedding
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_SAGEMAKER_PROJECT_ROOT = Path("/home/sagemaker-user/NeuroScope-AI")
@@ -44,6 +46,18 @@ PLANNED_CROSS_SPLIT_REVIEW_PATH = REPORTS_DIR / "near_duplicate_planned_cross_sp
 REVIEW_QUEUE_PATH = REPORTS_DIR / "near_duplicate_review_queue.csv"
 REVIEW_REPORT_PATH = REPORTS_DIR / "near_duplicate_review_report.json"
 REVIEW_HTML_PATH = REPORTS_DIR / "near_duplicate_review.html"
+REVIEW_FIGURE_PATHS = {
+    "hamming_distance": FIGURES_DIR / "near_duplicate_review_hamming_distance.png",
+    "cross_split_distribution": FIGURES_DIR
+    / "near_duplicate_review_cross_split_distribution.png",
+    "cross_class_matrix": FIGURES_DIR / "near_duplicate_review_cross_class_matrix.png",
+    "priority_distribution": FIGURES_DIR
+    / "near_duplicate_review_priority_distribution.png",
+    "class_candidate_counts": FIGURES_DIR / "near_duplicate_review_class_counts.png",
+}
+REVIEW_FIGURE_REFERENCES = {
+    name: f"figures/{path.name}" for name, path in REVIEW_FIGURE_PATHS.items()
+}
 SAGEMAKER_ENVIRONMENT_MARKERS = (
     "SAGEMAKER_APP_TYPE",
     "SAGEMAKER_INTERNAL_IMAGE_URI",
@@ -226,6 +240,42 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-gallery-pairs", type=int, default=DEFAULT_MAX_GALLERY_PAIRS)
     parser.add_argument("--max-image-pixels", type=int, default=DEFAULT_MAX_IMAGE_PIXELS)
     parser.add_argument(
+        "--thumbnail-max-width",
+        type=int,
+        default=asset_embedding.DEFAULT_THUMBNAIL_MAX_WIDTH,
+        help="Maximum embedded MRI thumbnail width in pixels.",
+    )
+    parser.add_argument(
+        "--thumbnail-max-height",
+        type=int,
+        default=asset_embedding.DEFAULT_THUMBNAIL_MAX_HEIGHT,
+        help="Maximum embedded MRI thumbnail height in pixels.",
+    )
+    parser.add_argument(
+        "--thumbnail-jpeg-quality",
+        type=int,
+        default=asset_embedding.DEFAULT_THUMBNAIL_JPEG_QUALITY,
+        help="JPEG quality for embedded MRI thumbnails.",
+    )
+    parser.add_argument(
+        "--max-thumbnail-bytes",
+        type=int,
+        default=asset_embedding.DEFAULT_MAX_THUMBNAIL_BYTES,
+        help="Maximum binary byte size for each embedded MRI thumbnail.",
+    )
+    parser.add_argument(
+        "--max-embedded-figure-bytes",
+        type=int,
+        default=asset_embedding.DEFAULT_MAX_FIGURE_BYTES,
+        help="Maximum binary byte size for each embedded PNG figure.",
+    )
+    parser.add_argument(
+        "--max-embedded-total-bytes",
+        type=int,
+        default=asset_embedding.DEFAULT_MAX_EMBEDDED_TOTAL_BYTES,
+        help="Maximum aggregate binary byte size embedded into one HTML dashboard.",
+    )
+    parser.add_argument(
         "--allow-missing-plan",
         action="store_true",
         help=(
@@ -318,11 +368,7 @@ def output_paths() -> tuple[Path, ...]:
         REVIEW_QUEUE_PATH,
         REVIEW_REPORT_PATH,
         REVIEW_HTML_PATH,
-        FIGURES_DIR / "near_duplicate_review_hamming_distance.png",
-        FIGURES_DIR / "near_duplicate_review_cross_split_distribution.png",
-        FIGURES_DIR / "near_duplicate_review_cross_class_matrix.png",
-        FIGURES_DIR / "near_duplicate_review_priority_distribution.png",
-        FIGURES_DIR / "near_duplicate_review_class_counts.png",
+        *REVIEW_FIGURE_PATHS.values(),
     )
 
 
@@ -330,6 +376,7 @@ def validate_arguments(args: argparse.Namespace) -> JsonDict:
     """Validate safe paths and refuse accidental overwrite of review outputs."""
     if args.page_size < 1 or args.max_gallery_pairs < 1 or args.max_image_pixels < 1:
         raise ReviewInputError("Page size, gallery limit, and image pixel limit must be positive.")
+    embedding_options_from_args(args)
     paths = {
         "quality": resolve_project_path(args.quality_report, must_exist=True),
         "exact": resolve_project_path(args.exact_duplicates, must_exist=True),
@@ -1019,13 +1066,7 @@ def save_figure(figure: Any, path: Path, overwrite: bool) -> None:
 def create_figures(metrics: JsonDict, overwrite: bool) -> dict[str, str]:
     """Create required high-resolution charts from validated metadata only."""
     plt = import_pyplot()
-    paths = {
-        "hamming_distance": FIGURES_DIR / "near_duplicate_review_hamming_distance.png",
-        "cross_split_distribution": FIGURES_DIR / "near_duplicate_review_cross_split_distribution.png",
-        "cross_class_matrix": FIGURES_DIR / "near_duplicate_review_cross_class_matrix.png",
-        "priority_distribution": FIGURES_DIR / "near_duplicate_review_priority_distribution.png",
-        "class_candidate_counts": FIGURES_DIR / "near_duplicate_review_class_counts.png",
-    }
+    paths = REVIEW_FIGURE_PATHS
 
     rows = metrics["hamming_distance_distribution"]
     figure, axis = plt.subplots(figsize=(9, 4.5))
@@ -1156,6 +1197,54 @@ def image_url(relative_path: str) -> str:
     return "../data/raw/classification/" + quote(relative_path, safe="/")
 
 
+def embedding_options_from_args(args: argparse.Namespace) -> asset_embedding.EmbeddingOptions:
+    """Build validated bounded Data-URI limits from the dashboard CLI options."""
+    options = asset_embedding.EmbeddingOptions(
+        thumbnail_max_width=args.thumbnail_max_width,
+        thumbnail_max_height=args.thumbnail_max_height,
+        thumbnail_jpeg_quality=args.thumbnail_jpeg_quality,
+        max_thumbnail_bytes=args.max_thumbnail_bytes,
+        max_figure_bytes=args.max_embedded_figure_bytes,
+        max_total_bytes=args.max_embedded_total_bytes,
+        max_image_pixels=args.max_image_pixels,
+    )
+    try:
+        options.validate()
+    except asset_embedding.AssetEmbeddingError as exception:
+        raise ReviewInputError(f"Invalid HTML asset embedding option: {exception}") from exception
+    return options
+
+
+def review_image_paths(records: Iterable[JsonDict]) -> list[str]:
+    """Collect each raw MRI path once without altering the candidate records."""
+    paths: set[str] = set()
+    for record in records:
+        for side in ("a", "b"):
+            path = record.get(f"image_{side}_path")
+            if not isinstance(path, str):
+                raise ReviewInputError("Dashboard candidate is missing an image path for embedding.")
+            paths.add(path)
+    return sorted(paths)
+
+
+def prepare_review_embedded_assets(
+    records: Iterable[JsonDict],
+    data_root: Path,
+    options: asset_embedding.EmbeddingOptions,
+) -> JsonDict:
+    """Embed trusted local figures and deduplicated MRI thumbnails for one review page."""
+    try:
+        return asset_embedding.prepare_embedded_assets(
+            data_root=data_root,
+            figures_root=FIGURES_DIR,
+            image_paths=review_image_paths(records),
+            figure_references=REVIEW_FIGURE_REFERENCES.values(),
+            options=options,
+        )
+    except asset_embedding.AssetEmbeddingError as exception:
+        raise ReviewInputError(f"Could not prepare embedded dashboard assets: {exception}") from exception
+
+
 def html_candidate(record: JsonDict, image_status: dict[str, JsonDict]) -> JsonDict:
     """Build a JSON-safe HTML record with explicit image availability metadata."""
     output = dict(record)
@@ -1166,13 +1255,54 @@ def html_candidate(record: JsonDict, image_status: dict[str, JsonDict]) -> JsonD
     return output
 
 
-def render_html(candidates: list[JsonDict], metrics: JsonDict, page_size: int) -> str:
-    """Create a self-contained client-side gallery with escaped data and no external requests."""
+def normalize_review_html_records(records: Iterable[JsonDict]) -> list[JsonDict]:
+    """Rebuild image URLs from validated paths before an HTML-only refresh.
+
+    Existing dashboard JSON is treated as data, never as a source of executable URLs.
+    File-based strings remain in the JSON payload and are later rendered with DOM
+    textContent, while direct-link targets are regenerated from safe relative paths.
+    """
+    normalized: list[JsonDict] = []
+    for index, record in enumerate(records, start=1):
+        if not isinstance(record, dict):
+            raise ReviewInputError(f"Dashboard candidate {index} is not an object.")
+        output = dict(record)
+        for side in ("a", "b"):
+            path = safe_relative_path(
+                output.get(f"image_{side}_path") or "",
+                f"image_{side}_path",
+                index,
+            )
+            output[f"image_{side}_path"] = path
+            output[f"image_{side}_url"] = image_url(path)
+            availability = output.get(f"image_{side}_availability")
+            output[f"image_{side}_availability"] = (
+                availability if isinstance(availability, dict) else {"status": "not_checked"}
+            )
+        normalized.append(output)
+    return normalized
+
+
+def render_html(
+    candidates: list[JsonDict],
+    metrics: JsonDict,
+    page_size: int,
+    embedded_assets: JsonDict | None = None,
+) -> str:
+    """Create a self-contained gallery with Data-URI assets and no viewer image fetches."""
+    embedded_assets = embedded_assets or {
+        "figures": {},
+        "images": {},
+        "metrics": {"status": "not_embedded"},
+    }
     payload = {
         "candidates": candidates,
         "metrics": metrics,
         "pageSize": page_size,
         "allowedDecisions": ALLOWED_REVIEWER_DECISIONS,
+        "embeddedFigures": embedded_assets["figures"],
+        "embeddedImages": embedded_assets["images"],
+        "assetEmbedding": embedded_assets["metrics"],
     }
     embedded_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
     decisions = ", ".join(ALLOWED_REVIEWER_DECISIONS)
@@ -1188,7 +1318,7 @@ def render_html(candidates: list[JsonDict], metrics: JsonDict, page_size: int) -
 * {{ box-sizing:border-box; }} body {{ margin:0; color:var(--ink); background:var(--bg); font:14px/1.45 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif; }}
 header {{ padding:24px max(20px,calc((100vw - 1500px)/2)); background:#0f172a; color:white; }} h1 {{ margin:0 0 6px; font-size:25px; }} .note {{ color:#dbeafe; max-width:1000px; }} main {{ max-width:1500px; margin:0 auto; padding:20px; }}
 .controls,.summary,.card {{ background:var(--panel); border:1px solid var(--line); border-radius:12px; box-shadow:0 1px 2px #0f172a12; }} .controls {{ padding:16px; display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; }} label {{ display:grid; gap:4px; font-weight:600; }} input,select,button {{ font:inherit; padding:8px; border:1px solid #b9c5d4; border-radius:7px; background:white; }} button {{ cursor:pointer; background:#eaf0f8; font-weight:600; }} .summary {{ margin:16px 0; padding:12px; display:flex; gap:18px; flex-wrap:wrap; }} .count {{ font-weight:700; }}
-#cards {{ display:grid; gap:16px; }} .charts {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; margin:16px 0; }} .charts figure {{ margin:0; }} .charts img {{ width:100%; max-height:280px; object-fit:contain; background:#fbfdff; }} .card {{ padding:16px; border-left:6px solid var(--p5); }} .p1 {{ border-left-color:var(--p1); }} .p2 {{ border-left-color:var(--p2); }} .p3 {{ border-left-color:var(--p3); }} .p4 {{ border-left-color:var(--p4); }}
+#cards {{ display:grid; gap:16px; }} .charts {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; margin:16px 0; }} .charts figure {{ margin:0; }} .charts img {{ width:100%; max-height:280px; object-fit:contain; background:#fbfdff; }} .chartAsset {{ width:100%; min-height:180px; display:grid; place-items:center; padding:14px; background:#fbfdff; color:var(--muted); text-align:center; }} .card {{ padding:16px; border-left:6px solid var(--p5); }} .p1 {{ border-left-color:var(--p1); }} .p2 {{ border-left-color:var(--p2); }} .p3 {{ border-left-color:var(--p3); }} .p4 {{ border-left-color:var(--p4); }}
 .cardHead {{ display:flex; gap:12px; align-items:baseline; flex-wrap:wrap; }} .badge {{ font-size:12px; border-radius:999px; padding:3px 8px; background:#e8edf3; }} .priority {{ font-weight:800; }} .images {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; margin-top:12px; }} figure {{ margin:0; border:1px solid var(--line); border-radius:8px; padding:8px; background:#fbfdff; }} img {{ display:block; width:100%; max-height:520px; object-fit:contain; background:#e8edf3; cursor:zoom-in; }} figcaption {{ margin-top:8px; overflow-wrap:anywhere; }} .meta {{ display:grid; grid-template-columns:max-content 1fr; gap:3px 9px; }} .meta dt {{ color:var(--muted); }} .meta dd {{ margin:0; overflow-wrap:anywhere; }} .unavailable {{ min-height:260px; display:grid; place-items:center; background:#fef2f2; color:#991b1b; border:1px dashed #ef4444; padding:14px; text-align:center; }}
 .pagination {{ display:flex; justify-content:space-between; align-items:center; margin:16px 0; }} .hidden {{ display:none; }} @media (max-width:800px) {{ .images {{ grid-template-columns:1fr; }} }}
 </style>
@@ -1207,11 +1337,11 @@ header {{ padding:24px max(20px,calc((100vw - 1500px)/2)); background:#0f172a; c
 </section>
 <section class=\"summary\" id=\"summary\"></section>
 <section class=\"charts\" aria-label=\"Review summary charts\">
-<figure><a href=\"figures/near_duplicate_review_hamming_distance.png\" target=\"_blank\" rel=\"noopener\"><img src=\"figures/near_duplicate_review_hamming_distance.png\" alt=\"Near Duplicate Hamming distance distribution\"></a><figcaption>Hamming distance distribution</figcaption></figure>
-<figure><a href=\"figures/near_duplicate_review_cross_split_distribution.png\" target=\"_blank\" rel=\"noopener\"><img src=\"figures/near_duplicate_review_cross_split_distribution.png\" alt=\"Cross-split Near Duplicate distribution\"></a><figcaption>Cross-split candidate distribution</figcaption></figure>
-<figure><a href=\"figures/near_duplicate_review_cross_class_matrix.png\" target=\"_blank\" rel=\"noopener\"><img src=\"figures/near_duplicate_review_cross_class_matrix.png\" alt=\"Cross-class Near Duplicate matrix\"></a><figcaption>Cross-class candidate matrix</figcaption></figure>
-<figure><a href=\"figures/near_duplicate_review_priority_distribution.png\" target=\"_blank\" rel=\"noopener\"><img src=\"figures/near_duplicate_review_priority_distribution.png\" alt=\"Review priority distribution\"></a><figcaption>Review priority distribution</figcaption></figure>
-<figure><a href=\"figures/near_duplicate_review_class_counts.png\" target=\"_blank\" rel=\"noopener\"><img src=\"figures/near_duplicate_review_class_counts.png\" alt=\"Class-wise Near Duplicate candidate counts\"></a><figcaption>Class-wise candidate endpoints</figcaption></figure>
+<figure data-figure-reference=\"figures/near_duplicate_review_hamming_distance.png\"><a href=\"figures/near_duplicate_review_hamming_distance.png\" target=\"_blank\" rel=\"noopener\"><div class=\"chartAsset\" data-chart-asset role=\"img\" aria-label=\"Near Duplicate Hamming distance distribution\">Embedded graph unavailable.</div></a><figcaption>Hamming distance distribution</figcaption></figure>
+<figure data-figure-reference=\"figures/near_duplicate_review_cross_split_distribution.png\"><a href=\"figures/near_duplicate_review_cross_split_distribution.png\" target=\"_blank\" rel=\"noopener\"><div class=\"chartAsset\" data-chart-asset role=\"img\" aria-label=\"Cross-split Near Duplicate distribution\">Embedded graph unavailable.</div></a><figcaption>Cross-split candidate distribution</figcaption></figure>
+<figure data-figure-reference=\"figures/near_duplicate_review_cross_class_matrix.png\"><a href=\"figures/near_duplicate_review_cross_class_matrix.png\" target=\"_blank\" rel=\"noopener\"><div class=\"chartAsset\" data-chart-asset role=\"img\" aria-label=\"Cross-class Near Duplicate matrix\">Embedded graph unavailable.</div></a><figcaption>Cross-class candidate matrix</figcaption></figure>
+<figure data-figure-reference=\"figures/near_duplicate_review_priority_distribution.png\"><a href=\"figures/near_duplicate_review_priority_distribution.png\" target=\"_blank\" rel=\"noopener\"><div class=\"chartAsset\" data-chart-asset role=\"img\" aria-label=\"Review priority distribution\">Embedded graph unavailable.</div></a><figcaption>Review priority distribution</figcaption></figure>
+<figure data-figure-reference=\"figures/near_duplicate_review_class_counts.png\"><a href=\"figures/near_duplicate_review_class_counts.png\" target=\"_blank\" rel=\"noopener\"><div class=\"chartAsset\" data-chart-asset role=\"img\" aria-label=\"Class-wise Near Duplicate candidate counts\">Embedded graph unavailable.</div></a><figcaption>Class-wise candidate endpoints</figcaption></figure>
 </section>
 <div class=\"pagination\"><button id=\"previous\">Previous</button><span id=\"page\"></span><button id=\"next\">Next</button></div>
 <section id=\"cards\"></section>
@@ -1224,6 +1354,16 @@ header {{ padding:24px max(20px,calc((100vw - 1500px)/2)); background:#0f172a; c
   const state = {{ page: 0 }};
   const $ = (id) => document.getElementById(id);
   const assetUrl = (value) => new URL(value, document.baseURI).href;
+  const hydrateEmbeddedFigures = () => {{
+    document.querySelectorAll('[data-figure-reference]').forEach((figure) => {{
+      const reference=figure.dataset.figureReference; const anchor=figure.querySelector('a'); const holder=figure.querySelector('[data-chart-asset]'); const asset=data.embeddedFigures[reference];
+      if (anchor) anchor.href=assetUrl(reference);
+      if (!holder) return;
+      if (asset && asset.status==='embedded') {{ const image=document.createElement('img'); image.src=asset.data_uri; image.alt=holder.getAttribute('aria-label') || 'Embedded dashboard figure'; holder.replaceWith(image); }}
+      else {{ holder.textContent=`Embedded graph unavailable: ${{asset && asset.reason ? asset.reason : 'not_embedded'}}`; }}
+    }});
+  }};
+  hydrateEmbeddedFigures();
   const controls = ['search','classFilter','distanceFilter','crossSplitFilter','crossClassFilter','priorityFilter','sort'].map($);
   const unique = (values) => [...new Set(values)].sort((a,b) => String(a).localeCompare(String(b)));
   const option = (select, value, text) => {{ const node=document.createElement('option'); node.value=value; node.textContent=text; select.append(node); }};
@@ -1248,16 +1388,18 @@ header {{ padding:24px max(20px,calc((100vw - 1500px)/2)); background:#0f172a; c
   }}
   function detail(label,value) {{ const dt=document.createElement('dt'); dt.textContent=label; const dd=document.createElement('dd'); dd.textContent=value ?? 'Unavailable'; return [dt,dd]; }}
   function imagePanel(candidate,side) {{
-    const figure=document.createElement('figure'); const availability=candidate[`image_${{side}}_availability`];
-    if (availability.status==='available' || availability.status==='not_checked') {{
-      const resourceUrl=assetUrl(candidate[`image_${{side}}_url`]);
-      const link=document.createElement('a'); link.href=resourceUrl; link.target='_blank'; link.rel='noopener';
-      const image=document.createElement('img'); image.src=resourceUrl; image.alt=`${{candidate.pair_id}} image ${{side.toUpperCase()}}`;
-      image.addEventListener('error', () => {{ const unavailable=document.createElement('div'); unavailable.className='unavailable'; unavailable.textContent=`Image unavailable: ${{candidate[`image_${{side}}_path`]}}`; link.replaceWith(unavailable); }});
+    const figure=document.createElement('figure'); const sourcePath=candidate[`image_${{side}}_path`]; const availability=candidate[`image_${{side}}_availability`] || {{status:'not_checked'}}; const resourceUrl=assetUrl(candidate[`image_${{side}}_url`]); const embedded=data.embeddedImages[sourcePath];
+    if (embedded && embedded.status==='embedded') {{
+      const link=document.createElement('a'); link.href=resourceUrl; link.target='_blank'; link.rel='noopener'; link.title='Open original image in a new tab';
+      const image=document.createElement('img'); image.src=embedded.data_uri; image.loading='lazy'; image.decoding='async'; image.alt=`${{candidate.pair_id}} image ${{side.toUpperCase()}} thumbnail`;
+      image.addEventListener('error', () => {{ const unavailable=document.createElement('div'); unavailable.className='unavailable'; unavailable.textContent=`Embedded thumbnail unavailable: ${{sourcePath}}`; link.replaceWith(unavailable); const direct=document.createElement('a'); direct.href=resourceUrl; direct.target='_blank'; direct.rel='noopener'; direct.textContent='Open original image in a new tab'; figure.prepend(direct); }});
       link.append(image); figure.append(link);
-    }} else {{ const unavailable=document.createElement('div'); unavailable.className='unavailable'; unavailable.textContent=`Image unavailable (${{availability.status}}): ${{candidate[`image_${{side}}_path`]}}`; figure.append(unavailable); }}
+    }} else {{
+      const unavailable=document.createElement('div'); unavailable.className='unavailable'; const reason=embedded && embedded.reason ? embedded.reason : availability.status; unavailable.textContent=`Image thumbnail unavailable (${{reason}}): ${{sourcePath}}`; figure.append(unavailable);
+      const direct=document.createElement('a'); direct.href=resourceUrl; direct.target='_blank'; direct.rel='noopener'; direct.textContent='Open original image in a new tab'; figure.append(direct);
+    }}
     const caption=document.createElement('figcaption'); const list=document.createElement('dl'); list.className='meta';
-    [ ['Path',candidate[`image_${{side}}_path`]], ['Class',candidate[`class_${{side}}`]], ['Original provenance',candidate[`source_provenance_${{side}}`]], ['Proposed split',candidate[`proposed_split_${{side}}`] || 'Unavailable'], ['Exact group ID',candidate[`exact_group_id_${{side}}`] || 'No exact-group match'], ['Exact group size',candidate[`exact_group_size_${{side}}`] || 'N/A'], ['Image metadata',`${{candidate[`width_${{side}}`]}} × ${{candidate[`height_${{side}}`]}} · ${{candidate[`mode_${{side}}`]}}`], ['Pixel SHA-256',candidate[`pixel_sha256_${{side}}`]] ].forEach(([label,value]) => list.append(...detail(label,value))); caption.append(list); figure.append(caption); return figure;
+    [ ['Path',sourcePath], ['Class',candidate[`class_${{side}}`]], ['Original provenance',candidate[`source_provenance_${{side}}`]], ['Proposed split',candidate[`proposed_split_${{side}}`] || 'Unavailable'], ['Exact group ID',candidate[`exact_group_id_${{side}}`] || 'No exact-group match'], ['Exact group size',candidate[`exact_group_size_${{side}}`] || 'N/A'], ['Image metadata',`${{candidate[`width_${{side}}`]}} × ${{candidate[`height_${{side}}`]}} · ${{candidate[`mode_${{side}}`]}}`], ['Pixel SHA-256',candidate[`pixel_sha256_${{side}}`]] ].forEach(([label,value]) => list.append(...detail(label,value))); caption.append(list); figure.append(caption); return figure;
   }}
   function render() {{
     const rows=filtered(); const pageCount=Math.max(1,Math.ceil(rows.length/data.pageSize)); state.page=Math.min(state.page,pageCount-1);
@@ -1282,8 +1424,12 @@ header {{ padding:24px max(20px,calc((100vw - 1500px)/2)); background:#0f172a; c
 </html>"""
 
 
-def refresh_review_html(html_path: Path) -> None:
-    """Refresh only an existing HTML gallery from its inert embedded JSON payload."""
+def refresh_review_html(
+    html_path: Path,
+    data_root: Path,
+    options: asset_embedding.EmbeddingOptions,
+) -> JsonDict:
+    """Refresh only an existing gallery, embedding trusted local assets into its HTML."""
     payload = read_embedded_dashboard_payload(html_path, "review-data")
     candidates = payload.get("candidates")
     metrics = payload.get("metrics")
@@ -1297,9 +1443,21 @@ def refresh_review_html(html_path: Path) -> None:
         or page_size < 1
     ):
         raise ReviewInputError("Existing Near Duplicate dashboard payload has an unsupported schema.")
-    # This explicit mode writes only html_path. It never regenerates review queues,
-    # reports, figures, split artifacts, or source MRI images.
-    write_text_new(html_path, render_html(candidates, metrics, page_size), overwrite=True)
+    candidates = normalize_review_html_records(candidates)
+    before_bytes = html_path.stat().st_size
+    embedded_assets = prepare_review_embedded_assets(candidates, data_root, options)
+    write_text_new(
+        html_path,
+        render_html(candidates, metrics, page_size, embedded_assets),
+        overwrite=True,
+    )
+    after_bytes = html_path.stat().st_size
+    return {
+        **embedded_assets["metrics"],
+        "html_size_before_bytes": before_bytes,
+        "html_size_after_bytes": after_bytes,
+        "html_size_delta_bytes": after_bytes - before_bytes,
+    }
 
 
 def queue_rows(candidates: Iterable[JsonDict]) -> list[JsonDict]:
@@ -1371,7 +1529,7 @@ def write_json_new(path: Path, payload: JsonDict, overwrite: bool) -> None:
     temporary.replace(path)
 
 
-def build_review(args: argparse.Namespace, paths: JsonDict) -> tuple[JsonDict, list[JsonDict], str]:
+def build_review(args: argparse.Namespace, paths: JsonDict) -> tuple[JsonDict, list[JsonDict], JsonDict]:
     """Validate evidence, enrich review candidates, and build output content in memory."""
     quality = read_json_object(paths["quality"], "classification_quality_report.json")
     leakage = read_json_object(paths["leakage"], "leakage_analysis_report.json")
@@ -1492,16 +1650,20 @@ def build_review(args: argparse.Namespace, paths: JsonDict) -> tuple[JsonDict, l
         "outputs": {},
         "completed_at_utc": utc_now(),
     }
-    return report, html_records, render_html(html_records, metrics, args.page_size)
+    return report, html_records, metrics
 
 
 def write_outputs(
     report: JsonDict,
     html_records: list[JsonDict],
-    html_page: str,
+    metrics: JsonDict,
+    *,
+    page_size: int,
+    data_root: Path,
+    embedding_options: asset_embedding.EmbeddingOptions,
     overwrite: bool,
 ) -> None:
-    """Persist only new review artifacts after all validation and enrichment succeed."""
+    """Persist new review artifacts after embedding bounded local assets into HTML."""
     queue_fields = [
         "pair_id", "image_a_path", "image_b_path", "class_a", "class_b",
         "source_provenance_a", "source_provenance_b", "proposed_split_a", "proposed_split_b",
@@ -1510,14 +1672,28 @@ def write_outputs(
         "priority_rule_version", "review_status", "reviewer_decision", "reviewer_notes",
         "reviewer_id", "reviewed_at_utc",
     ]
+    figures = create_figures(metrics, overwrite)
+    embedded_assets = prepare_review_embedded_assets(
+        html_records,
+        data_root,
+        embedding_options,
+    )
+    html_page = render_html(html_records, metrics, page_size, embedded_assets)
+    previous_html_size = REVIEW_HTML_PATH.stat().st_size if REVIEW_HTML_PATH.exists() else 0
     rows = queue_rows(html_records)
     write_csv_new(REVIEW_QUEUE_PATH, queue_fields, rows, overwrite)
+    write_text_new(REVIEW_HTML_PATH, html_page, overwrite)
+    report["html_asset_embedding"] = {
+        **embedded_assets["metrics"],
+        "html_size_before_bytes": previous_html_size,
+        "html_size_after_bytes": REVIEW_HTML_PATH.stat().st_size,
+        "html_size_delta_bytes": REVIEW_HTML_PATH.stat().st_size - previous_html_size,
+    }
     report["outputs"] = {
         "review_queue": project_relative(REVIEW_QUEUE_PATH),
         "html_gallery": project_relative(REVIEW_HTML_PATH),
-        "figures": create_figures(report["analysis"], overwrite),
+        "figures": figures,
     }
-    write_text_new(REVIEW_HTML_PATH, html_page, overwrite)
     write_json_new(REVIEW_REPORT_PATH, report, overwrite)
 
 
@@ -1531,6 +1707,16 @@ def print_summary(report: JsonDict) -> None:
     print(f"Plan enrichment: {report['plan_enrichment_status']}")
     print(f"Review queue: {REVIEW_QUEUE_PATH}")
     print(f"HTML gallery: {REVIEW_HTML_PATH}")
+    embedding = report.get("html_asset_embedding")
+    if isinstance(embedding, dict):
+        print(
+            "Embedded figures / MRI thumbnails: "
+            f"{embedding['figure_embedded_count']} / {embedding['thumbnail_embedded_count']}"
+        )
+        print(
+            "HTML size before / after: "
+            f"{embedding['html_size_before_bytes']} / {embedding['html_size_after_bytes']} bytes"
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1541,12 +1727,41 @@ def main(argv: list[str] | None = None) -> int:
         ensure_sagemaker_runtime()
         if args.refresh_html_only:
             html_path = resolve_project_path(REVIEW_HTML_PATH, must_exist=True)
-            refresh_review_html(html_path)
+            data_root = resolve_project_path(args.data_root, must_exist=True, directory=True)
+            summary = refresh_review_html(
+                html_path,
+                data_root,
+                embedding_options_from_args(args),
+            )
             print(f"Near Duplicate HTML gallery refreshed: {html_path}")
+            print(
+                "Embedded figures / MRI thumbnails: "
+                f"{summary['figure_embedded_count']} / {summary['thumbnail_embedded_count']}"
+            )
+            print(
+                "Embedded binary bytes / cap: "
+                f"{summary['total_binary_bytes']} / {summary['max_total_bytes']}"
+            )
+            print(
+                "Unavailable figures / MRI thumbnails: "
+                f"{summary['figure_unavailable_count']} / {summary['thumbnail_unavailable_count']}"
+            )
+            print(
+                "HTML size before / after: "
+                f"{summary['html_size_before_bytes']} / {summary['html_size_after_bytes']} bytes"
+            )
             return 0
         paths = validate_arguments(args)
-        report, html_records, html_page = build_review(args, paths)
-        write_outputs(report, html_records, html_page, args.overwrite_output)
+        report, html_records, metrics = build_review(args, paths)
+        write_outputs(
+            report,
+            html_records,
+            metrics,
+            page_size=args.page_size,
+            data_root=paths["data_root"],
+            embedding_options=embedding_options_from_args(args),
+            overwrite=args.overwrite_output,
+        )
     except (ReviewInputError, RuntimeError, OSError, json.JSONDecodeError, csv.Error) as exception:
         LOGGER.error("Near Duplicate review was not generated: %s", exception)
         return 2

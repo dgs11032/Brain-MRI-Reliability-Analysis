@@ -10,6 +10,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import urljoin
 
+from PIL import Image
+
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -290,6 +292,32 @@ class NearDuplicateComponentAnalysisTests(unittest.TestCase):
         ]
         graph, components = self.analyze(candidates)
         records = component_analysis.html_components(components, {})
+        embedded_assets = {
+            "figures": {
+                "figures/near_duplicate_graph_overview.png": {
+                    "status": "embedded",
+                    "data_uri": "data:image/png;base64,cG5n",
+                    "byte_count": 3,
+                }
+            },
+            "images": {
+                image_a: {
+                    "status": "embedded",
+                    "data_uri": "data:image/jpeg;base64,amVwZw==",
+                    "byte_count": 4,
+                    "width": 100,
+                    "height": 100,
+                },
+                image_b: {
+                    "status": "embedded",
+                    "data_uri": "data:image/jpeg;base64,amVwZw==",
+                    "byte_count": 4,
+                    "width": 100,
+                    "height": 100,
+                },
+            },
+            "metrics": {"thumbnail_embedded_count": 2, "figure_embedded_count": 1},
+        }
         page = component_analysis.render_html(
             records,
             {
@@ -301,19 +329,28 @@ class NearDuplicateComponentAnalysisTests(unittest.TestCase):
                 "plan_enrichment_status": "unavailable",
             },
             20,
+            embedded_assets,
         )
 
         self.assertIn("near_<\\/script>.jpg", page)
         self.assertNotIn("innerHTML", page)
-        self.assertIn('src="figures/near_duplicate_graph_overview.png"', page)
+        self.assertIn('data-figure-reference="figures/near_duplicate_graph_overview.png"', page)
         self.assertEqual(
             component_analysis.image_url(image_b),
             "../data/raw/classification/Training/Alpha/regular%20image.jpg",
         )
         self.assertIn('<base href="./">', page)
         self.assertIn("new URL(value, document.baseURI)", page)
-        self.assertIn("link.href=resourceUrl", page)
-        self.assertIn("image.src=resourceUrl", page)
+        self.assertIn("image.src=embedded.data_uri", page)
+        self.assertIn("image.loading='lazy'", page)
+        self.assertIn("hydrateEmbeddedFigures", page)
+        self.assertIn("embeddedFigures", page)
+        self.assertIn("embeddedImages", page)
+        self.assertIn("data:image/png;base64,cG5n", page)
+        self.assertIn("data:image/jpeg;base64,amVwZw==", page)
+        self.assertNotIn('src=\"figures/', page)
+        self.assertNotIn("image.src=resourceUrl", page)
+        self.assertIn("Open original image in a new tab", page)
         for control_id in (
             "search",
             "classFilter",
@@ -401,11 +438,17 @@ class NearDuplicateComponentAnalysisTests(unittest.TestCase):
             )
             html_path.write_text(legacy_page, encoding="utf-8")
 
-            component_analysis.refresh_component_html(html_path)
+            summary = component_analysis.refresh_component_html(
+                html_path,
+                directory / "data" / "raw" / "classification",
+                component_analysis.asset_embedding.EmbeddingOptions(),
+            )
 
             refreshed = html_path.read_text(encoding="utf-8")
             self.assertIn('<base href="./">', refreshed)
             self.assertIn("new URL(value, document.baseURI)", refreshed)
+            self.assertIn("embeddedImages", refreshed)
+            self.assertGreater(summary["html_size_after_bytes"], 0)
             self.assertEqual(csv_path.read_text(encoding="utf-8"), "reviewer state\npreserve\n")
             self.assertEqual(
                 json_path.read_text(encoding="utf-8"), '{"analysis":"preserved"}\n'
@@ -416,6 +459,89 @@ class NearDuplicateComponentAnalysisTests(unittest.TestCase):
             self.assertEqual(payload["components"], records)
             self.assertEqual(payload["metrics"], metrics)
             self.assertEqual(payload["pageSize"], 20)
+            self.assertEqual(
+                payload["embeddedImages"][image_a]["status"], "unavailable"
+            )
+
+    def test_html_only_refresh_embeds_local_component_assets(self) -> None:
+        """Component refresh embeds local thumbnails and figures without touching sidecars."""
+        image_a = "Training/Alpha/a.jpg"
+        image_b = "Training/Alpha/b.jpg"
+        _, components = self.analyze(
+            [
+                candidate(
+                    "near_00002",
+                    image_a,
+                    digest("a"),
+                    "Alpha",
+                    "Training",
+                    image_b,
+                    digest("b"),
+                    "Alpha",
+                    "Training",
+                )
+            ]
+        )
+        records = component_analysis.html_components(components, {})
+        metrics = {
+            "component_count": 1,
+            "raw_graph_node_count": 2,
+            "canonical_group_count": 2,
+            "raw_near_candidate_count": 1,
+            "candidate_search_complete": True,
+            "plan_enrichment_status": "unavailable",
+        }
+        with TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            data_root = directory / "data" / "raw" / "classification"
+            figures_root = directory / "reports" / "figures"
+            first_image = data_root / image_a
+            second_image = data_root / image_b
+            first_image.parent.mkdir(parents=True)
+            second_image.parent.mkdir(parents=True, exist_ok=True)
+            figures_root.mkdir(parents=True)
+            Image.new("L", (640, 320), color=120).save(first_image, format="JPEG")
+            Image.new("L", (320, 640), color=80).save(second_image, format="JPEG")
+            Image.new("RGB", (40, 20), color=(20, 100, 180)).save(
+                figures_root / "chart.png", format="PNG"
+            )
+            html_path = directory / "near_duplicate_components.html"
+            csv_path = directory / "near_duplicate_components.csv"
+            json_path = directory / "near_duplicate_component_report.json"
+            html_path.write_text(
+                component_analysis.render_html(records, metrics, 20), encoding="utf-8"
+            )
+            csv_path.write_text("reviewer state\npreserved\n", encoding="utf-8")
+            json_path.write_text('{"status":"preserved"}\n', encoding="utf-8")
+            before_bytes = html_path.stat().st_size
+            with patch.object(component_analysis, "FIGURES_DIR", figures_root), patch.object(
+                component_analysis, "FIGURE_REFERENCES", {"chart": "figures/chart.png"}
+            ):
+                summary = component_analysis.refresh_component_html(
+                    html_path,
+                    data_root,
+                    component_analysis.asset_embedding.EmbeddingOptions(
+                        thumbnail_max_width=128,
+                        thumbnail_max_height=128,
+                        max_thumbnail_bytes=20_000,
+                        max_figure_bytes=20_000,
+                        max_total_bytes=100_000,
+                    ),
+                )
+            payload = component_analysis.near_review.read_embedded_dashboard_payload(
+                html_path, "component-data"
+            )
+            self.assertEqual(payload["embeddedFigures"]["figures/chart.png"]["status"], "embedded")
+            self.assertEqual(payload["embeddedImages"][image_a]["status"], "embedded")
+            self.assertTrue(
+                payload["embeddedImages"][image_a]["data_uri"].startswith(
+                    "data:image/jpeg;base64,"
+                )
+            )
+            self.assertGreater(summary["html_size_after_bytes"], before_bytes)
+            self.assertEqual(summary["html_size_before_bytes"], before_bytes)
+            self.assertEqual(csv_path.read_text(encoding="utf-8"), "reviewer state\npreserved\n")
+            self.assertEqual(json_path.read_text(encoding="utf-8"), '{"status":"preserved"}\n')
 
     def test_component_csv_has_required_summary_and_member_fields(self) -> None:
         """CSV rows expose the requested summary columns and unambiguous member paths."""

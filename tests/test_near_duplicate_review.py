@@ -6,7 +6,10 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from urllib.parse import urljoin
+
+from PIL import Image
 
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
@@ -168,7 +171,38 @@ class NearDuplicateReviewTests(unittest.TestCase):
             {},
             plan_by_path=None,
         )
-        page = review.render_html(candidate, review.review_metrics(candidate), page_size=25)
+        embedded_assets = {
+            "figures": {
+                "figures/near_duplicate_review_hamming_distance.png": {
+                    "status": "embedded",
+                    "data_uri": "data:image/png;base64,cG5n",
+                    "byte_count": 3,
+                }
+            },
+            "images": {
+                "Training/class_a/a.jpg": {
+                    "status": "embedded",
+                    "data_uri": "data:image/jpeg;base64,amVwZw==",
+                    "byte_count": 4,
+                    "width": 100,
+                    "height": 100,
+                },
+                "Testing/class_a/b.jpg": {
+                    "status": "embedded",
+                    "data_uri": "data:image/jpeg;base64,amVwZw==",
+                    "byte_count": 4,
+                    "width": 100,
+                    "height": 100,
+                },
+            },
+            "metrics": {"thumbnail_embedded_count": 2, "figure_embedded_count": 1},
+        }
+        page = review.render_html(
+            candidate,
+            review.review_metrics(candidate),
+            page_size=25,
+            embedded_assets=embedded_assets,
+        )
 
         self.assertIn('id="search"', page)
         self.assertIn('id="classFilter"', page)
@@ -184,8 +218,16 @@ class NearDuplicateReviewTests(unittest.TestCase):
         self.assertNotIn("</script>", page.split('id="review-data"')[1].split("</script>")[0])
         self.assertIn('<base href="./">', page)
         self.assertIn("new URL(value, document.baseURI)", page)
-        self.assertIn("link.href=resourceUrl", page)
-        self.assertIn("image.src=resourceUrl", page)
+        self.assertIn("image.src=embedded.data_uri", page)
+        self.assertIn("image.loading='lazy'", page)
+        self.assertIn("hydrateEmbeddedFigures", page)
+        self.assertIn("embeddedFigures", page)
+        self.assertIn("embeddedImages", page)
+        self.assertIn("data:image/png;base64,cG5n", page)
+        self.assertIn("data:image/jpeg;base64,amVwZw==", page)
+        self.assertNotIn('src=\"figures/', page)
+        self.assertNotIn("image.src=resourceUrl", page)
+        self.assertIn("Open original image in a new tab", page)
 
     def test_dashboard_urls_resolve_through_sagemaker_file_route(self) -> None:
         """Keep chart and MRI URLs under the current JupyterLab file-handler prefix."""
@@ -257,20 +299,107 @@ class NearDuplicateReviewTests(unittest.TestCase):
             )
             html_path.write_text(legacy_page, encoding="utf-8")
 
-            review.refresh_review_html(html_path)
+            summary = review.refresh_review_html(
+                html_path,
+                directory / "data" / "raw" / "classification",
+                review.asset_embedding.EmbeddingOptions(),
+            )
 
             refreshed = html_path.read_text(encoding="utf-8")
             self.assertIn('<base href="./">', refreshed)
             self.assertIn("new URL(value, document.baseURI)", refreshed)
+            self.assertIn("embeddedImages", refreshed)
+            self.assertGreater(summary["html_size_after_bytes"], 0)
             self.assertEqual(csv_path.read_text(encoding="utf-8"), "reviewer decision\nkeep\n")
             self.assertEqual(
                 json_path.read_text(encoding="utf-8"),
                 '{"review_status":"preserved"}\n',
             )
             payload = review.read_embedded_dashboard_payload(html_path, "review-data")
-            self.assertEqual(payload["candidates"], candidates)
+            self.assertEqual(
+                payload["candidates"], review.normalize_review_html_records(candidates)
+            )
             self.assertEqual(payload["metrics"], metrics)
             self.assertEqual(payload["pageSize"], 25)
+            self.assertEqual(
+                payload["embeddedImages"]["Training/class_a/a.jpg"]["status"],
+                "unavailable",
+            )
+
+    def test_html_only_refresh_embeds_local_thumbnails_and_figures(self) -> None:
+        """Refresh embeds trusted local assets, grows HTML, and leaves review sidecars unchanged."""
+        candidates = review.enrich_candidates(
+            [
+                review.parse_near_candidates(
+                    [
+                        self._near_row(
+                            candidate_id="near_00002",
+                            path_a="Training/class_a/a.jpg",
+                            path_b="Testing/class_a/b.jpg",
+                            class_a="class_a",
+                            class_b="class_a",
+                            split_a="Training",
+                            split_b="Testing",
+                            cross_class="False",
+                            train_test_candidate="True",
+                            hamming_distance="2",
+                        )
+                    ]
+                )[0]
+            ],
+            {},
+            plan_by_path=None,
+        )
+        metrics = review.review_metrics(candidates)
+        with TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            data_root = directory / "data" / "raw" / "classification"
+            figures_root = directory / "reports" / "figures"
+            first_image = data_root / "Training" / "class_a" / "a.jpg"
+            second_image = data_root / "Testing" / "class_a" / "b.jpg"
+            first_image.parent.mkdir(parents=True)
+            second_image.parent.mkdir(parents=True)
+            figures_root.mkdir(parents=True)
+            Image.new("L", (640, 320), color=128).save(first_image, format="JPEG")
+            Image.new("L", (320, 640), color=96).save(second_image, format="JPEG")
+            Image.new("RGB", (40, 20), color=(20, 100, 180)).save(
+                figures_root / "chart.png", format="PNG"
+            )
+            html_path = directory / "near_duplicate_review.html"
+            csv_path = directory / "near_duplicate_review_queue.csv"
+            json_path = directory / "near_duplicate_review_report.json"
+            html_path.write_text(review.render_html(candidates, metrics, 25), encoding="utf-8")
+            csv_path.write_text("reviewer decision\npreserved\n", encoding="utf-8")
+            json_path.write_text('{"status":"preserved"}\n', encoding="utf-8")
+            before_bytes = html_path.stat().st_size
+            with patch.object(review, "FIGURES_DIR", figures_root), patch.object(
+                review, "REVIEW_FIGURE_REFERENCES", {"chart": "figures/chart.png"}
+            ):
+                summary = review.refresh_review_html(
+                    html_path,
+                    data_root,
+                    review.asset_embedding.EmbeddingOptions(
+                        thumbnail_max_width=128,
+                        thumbnail_max_height=128,
+                        max_thumbnail_bytes=20_000,
+                        max_figure_bytes=20_000,
+                        max_total_bytes=100_000,
+                    ),
+                )
+            payload = review.read_embedded_dashboard_payload(html_path, "review-data")
+            self.assertEqual(payload["embeddedFigures"]["figures/chart.png"]["status"], "embedded")
+            self.assertEqual(
+                payload["embeddedImages"]["Training/class_a/a.jpg"]["status"], "embedded"
+            )
+            self.assertTrue(
+                payload["embeddedImages"]["Training/class_a/a.jpg"]["data_uri"].startswith(
+                    "data:image/jpeg;base64,"
+                )
+            )
+            self.assertGreater(summary["html_size_after_bytes"], before_bytes)
+            self.assertEqual(summary["html_size_before_bytes"], before_bytes)
+            self.assertEqual(csv_path.read_text(encoding="utf-8"), "reviewer decision\npreserved\n")
+            self.assertEqual(json_path.read_text(encoding="utf-8"), '{"status":"preserved"}\n')
 
     @unittest.skipUnless(
         (Path(__file__).resolve().parents[1] / "reports" / "near_duplicates.csv").is_file(),

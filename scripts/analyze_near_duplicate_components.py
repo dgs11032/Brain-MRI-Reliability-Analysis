@@ -24,6 +24,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 from urllib.parse import unquote
 
+import dashboard_asset_embedding as asset_embedding
 import generate_near_duplicate_review as near_review
 
 
@@ -58,6 +59,7 @@ FIGURE_PATHS = {
     "top_risk_component_networks": FIGURES_DIR
     / "near_duplicate_component_top_risk_networks.png",
 }
+FIGURE_REFERENCES = {name: f"figures/{path.name}" for name, path in FIGURE_PATHS.items()}
 
 SAGEMAKER_ENVIRONMENT_MARKERS = (
     "SAGEMAKER_APP_TYPE",
@@ -151,6 +153,42 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--data-root", type=Path, default=DATA_ROOT)
     parser.add_argument("--page-size", type=int, default=DEFAULT_PAGE_SIZE)
     parser.add_argument("--max-image-pixels", type=int, default=DEFAULT_MAX_IMAGE_PIXELS)
+    parser.add_argument(
+        "--thumbnail-max-width",
+        type=int,
+        default=asset_embedding.DEFAULT_THUMBNAIL_MAX_WIDTH,
+        help="Maximum embedded MRI thumbnail width in pixels.",
+    )
+    parser.add_argument(
+        "--thumbnail-max-height",
+        type=int,
+        default=asset_embedding.DEFAULT_THUMBNAIL_MAX_HEIGHT,
+        help="Maximum embedded MRI thumbnail height in pixels.",
+    )
+    parser.add_argument(
+        "--thumbnail-jpeg-quality",
+        type=int,
+        default=asset_embedding.DEFAULT_THUMBNAIL_JPEG_QUALITY,
+        help="JPEG quality for embedded MRI thumbnails.",
+    )
+    parser.add_argument(
+        "--max-thumbnail-bytes",
+        type=int,
+        default=asset_embedding.DEFAULT_MAX_THUMBNAIL_BYTES,
+        help="Maximum binary byte size for each embedded MRI thumbnail.",
+    )
+    parser.add_argument(
+        "--max-embedded-figure-bytes",
+        type=int,
+        default=asset_embedding.DEFAULT_MAX_FIGURE_BYTES,
+        help="Maximum binary byte size for each embedded PNG figure.",
+    )
+    parser.add_argument(
+        "--max-embedded-total-bytes",
+        type=int,
+        default=asset_embedding.DEFAULT_MAX_EMBEDDED_TOTAL_BYTES,
+        help="Maximum aggregate binary byte size embedded into one HTML dashboard.",
+    )
     parser.add_argument(
         "--max-network-components",
         type=int,
@@ -261,6 +299,7 @@ def validate_arguments(args: argparse.Namespace) -> JsonDict:
         raise ComponentInputError(
             "Page size, image pixel limit, and network component limit must be positive."
         )
+    embedding_options_from_args(args)
     paths = {
         "quality": resolve_project_path(args.quality_report, must_exist=True),
         "exact": resolve_project_path(args.exact_duplicates, must_exist=True),
@@ -1294,6 +1333,56 @@ def image_url(relative_path: str) -> str:
     return near_review.image_url(relative_path)
 
 
+def embedding_options_from_args(args: argparse.Namespace) -> asset_embedding.EmbeddingOptions:
+    """Build validated bounded Data-URI limits from component dashboard CLI options."""
+    options = asset_embedding.EmbeddingOptions(
+        thumbnail_max_width=args.thumbnail_max_width,
+        thumbnail_max_height=args.thumbnail_max_height,
+        thumbnail_jpeg_quality=args.thumbnail_jpeg_quality,
+        max_thumbnail_bytes=args.max_thumbnail_bytes,
+        max_figure_bytes=args.max_embedded_figure_bytes,
+        max_total_bytes=args.max_embedded_total_bytes,
+        max_image_pixels=args.max_image_pixels,
+    )
+    try:
+        options.validate()
+    except asset_embedding.AssetEmbeddingError as exception:
+        raise ComponentInputError(f"Invalid HTML asset embedding option: {exception}") from exception
+    return options
+
+
+def component_image_paths(records: Iterable[JsonDict]) -> list[str]:
+    """Collect deduplicated raw MRI paths from client-ready component records."""
+    paths: set[str] = set()
+    for record in records:
+        members = record.get("members")
+        if not isinstance(members, list):
+            raise ComponentInputError("Component dashboard record is missing member images.")
+        for member in members:
+            if not isinstance(member, dict) or not isinstance(member.get("path"), str):
+                raise ComponentInputError("Component dashboard member is missing an image path.")
+            paths.add(member["path"])
+    return sorted(paths)
+
+
+def prepare_component_embedded_assets(
+    records: Iterable[JsonDict],
+    data_root: Path,
+    options: asset_embedding.EmbeddingOptions,
+) -> JsonDict:
+    """Embed trusted local figures and deduplicated MRI thumbnails for one component page."""
+    try:
+        return asset_embedding.prepare_embedded_assets(
+            data_root=data_root,
+            figures_root=FIGURES_DIR,
+            image_paths=component_image_paths(records),
+            figure_references=FIGURE_REFERENCES.values(),
+            options=options,
+        )
+    except asset_embedding.AssetEmbeddingError as exception:
+        raise ComponentInputError(f"Could not prepare embedded dashboard assets: {exception}") from exception
+
+
 def verify_node_images(
     nodes: Iterable[JsonDict], data_root: Path, max_pixels: int
 ) -> dict[str, JsonDict]:
@@ -1456,13 +1545,62 @@ def html_components(
     return records
 
 
-def render_html(components: list[JsonDict], metrics: JsonDict, page_size: int) -> str:
-    """Render a standalone, no-external-request component gallery with safe DOM APIs."""
+def normalize_component_html_records(records: Iterable[JsonDict]) -> list[JsonDict]:
+    """Rebuild original-image links from validated member paths on HTML-only refresh."""
+    normalized: list[JsonDict] = []
+    for component_index, record in enumerate(records, start=1):
+        if not isinstance(record, dict):
+            raise ComponentInputError(f"Component dashboard record {component_index} is not an object.")
+        members = record.get("members")
+        if not isinstance(members, list):
+            raise ComponentInputError(
+                f"Component dashboard record {component_index} is missing member images."
+            )
+        output = dict(record)
+        output_members: list[JsonDict] = []
+        for member_index, member in enumerate(members, start=1):
+            if not isinstance(member, dict):
+                raise ComponentInputError(
+                    f"Component {component_index} member {member_index} is not an object."
+                )
+            output_member = dict(member)
+            path = near_review.safe_relative_path(
+                output_member.get("path") or "",
+                "member.path",
+                member_index,
+            )
+            output_member["path"] = path
+            output_member["image_url"] = image_url(path)
+            availability = output_member.get("image_availability")
+            output_member["image_availability"] = (
+                availability if isinstance(availability, dict) else {"status": "not_checked"}
+            )
+            output_members.append(output_member)
+        output["members"] = output_members
+        normalized.append(output)
+    return normalized
+
+
+def render_html(
+    components: list[JsonDict],
+    metrics: JsonDict,
+    page_size: int,
+    embedded_assets: JsonDict | None = None,
+) -> str:
+    """Render a self-contained component gallery with Data-URI assets and safe DOM APIs."""
+    embedded_assets = embedded_assets or {
+        "figures": {},
+        "images": {},
+        "metrics": {"status": "not_embedded"},
+    }
     payload = {
         "components": components,
         "metrics": metrics,
         "pageSize": page_size,
         "priorityLabels": PRIORITY_LABELS,
+        "embeddedFigures": embedded_assets["figures"],
+        "embeddedImages": embedded_assets["images"],
+        "assetEmbedding": embedded_assets["metrics"],
     }
     embedded_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
     template = """<!doctype html>
@@ -1477,7 +1615,7 @@ __DASHBOARD_DOCUMENT_BASE__
 * { box-sizing:border-box; } body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
 header { background:#0f172a; color:#fff; padding:26px max(20px,calc((100vw - 1600px)/2)); } h1 { font-size:26px; margin:0 0 8px; } .note { color:#dbeafe; max-width:1180px; } main { max-width:1600px; padding:20px; margin:0 auto; }
 .controls,.summary,.card { background:var(--panel); border:1px solid var(--line); border-radius:12px; box-shadow:0 1px 2px #0f172a12; } .controls { display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:12px; padding:16px; } label { display:grid; gap:4px; font-weight:650; } input,select,button { font:inherit; border:1px solid #b9c7d9; border-radius:7px; background:#fff; padding:8px; } button { cursor:pointer; background:#eef3f9; font-weight:650; } button:disabled { cursor:not-allowed; opacity:.5; }
-.summary { display:flex; flex-wrap:wrap; gap:15px; padding:12px; margin:16px 0; } .summary span { white-space:nowrap; } .charts { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; margin:16px 0; } .charts figure { margin:0; background:#fff; border:1px solid var(--line); border-radius:10px; padding:8px; } .charts img { display:block; width:100%; height:270px; object-fit:contain; background:#fbfdff; }
+.summary { display:flex; flex-wrap:wrap; gap:15px; padding:12px; margin:16px 0; } .summary span { white-space:nowrap; } .charts { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; margin:16px 0; } .charts figure { margin:0; background:#fff; border:1px solid var(--line); border-radius:10px; padding:8px; } .charts img { display:block; width:100%; height:270px; object-fit:contain; background:#fbfdff; } .chartAsset { width:100%; min-height:270px; display:grid; place-items:center; padding:14px; background:#fbfdff; color:var(--muted); text-align:center; }
 #cards { display:grid; gap:18px; } .card { border-left:7px solid var(--p4); padding:16px; overflow:hidden; } .p1 { border-left-color:var(--p1); } .p2 { border-left-color:var(--p2); } .p3 { border-left-color:var(--p3); } .cardHead { display:flex; flex-wrap:wrap; align-items:baseline; gap:9px; } .componentId { font-size:17px; overflow-wrap:anywhere; } .badge { display:inline-block; border-radius:999px; padding:3px 9px; background:#e9eff6; font-size:12px; } .priority { font-weight:800; }
 .componentGrid { display:grid; grid-template-columns:minmax(300px,.9fr) minmax(420px,1.5fr); gap:14px; margin-top:14px; } .facts { border:1px solid var(--line); border-radius:9px; padding:11px; background:#fbfdff; } .facts dl { display:grid; grid-template-columns:max-content 1fr; gap:5px 10px; margin:0; } .facts dt { color:var(--muted); } .facts dd { margin:0; overflow-wrap:anywhere; } .networkWrap { border:1px solid var(--line); border-radius:9px; padding:8px; background:#fbfdff; } .networkTitle { color:var(--muted); margin:0 0 5px; font-size:12px; font-weight:650; } .network { width:100%; min-height:260px; display:block; } .gallery { display:grid; grid-template-columns:repeat(auto-fill,minmax(215px,1fr)); gap:12px; margin-top:14px; } .gallery figure { margin:0; border:1px solid var(--line); border-radius:8px; padding:8px; background:#fbfdff; } .gallery img { display:block; height:190px; width:100%; object-fit:contain; background:#e8edf4; cursor:zoom-in; } .gallery figcaption { margin-top:8px; overflow-wrap:anywhere; } .meta { display:grid; grid-template-columns:max-content 1fr; gap:3px 8px; margin:0; } .meta dt { color:var(--muted); } .meta dd { margin:0; overflow-wrap:anywhere; } .unavailable { min-height:190px; display:grid; place-items:center; text-align:center; padding:10px; border:1px dashed #dc2626; color:#991b1b; background:#fef2f2; } .galleryMore { margin-top:12px; } .pagination { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:16px 0; } .legend { color:var(--muted); font-size:12px; margin:9px 0 0; }
 @media (max-width:900px) { .componentGrid { grid-template-columns:1fr; } } @media (max-width:600px) { main { padding:12px; } .gallery { grid-template-columns:1fr; } }
@@ -1499,11 +1637,11 @@ header { background:#0f172a; color:#fff; padding:26px max(20px,calc((100vw - 160
 </section>
 <section id="summary" class="summary" aria-live="polite"></section>
 <section class="charts" aria-label="Component analysis charts">
-<figure><a href="figures/near_duplicate_component_size_distribution.png" target="_blank" rel="noopener"><img src="figures/near_duplicate_component_size_distribution.png" alt="Near Duplicate connected component size distribution"></a><figcaption>Component size distribution</figcaption></figure>
-<figure><a href="figures/near_duplicate_component_class_conflicts.png" target="_blank" rel="noopener"><img src="figures/near_duplicate_component_class_conflicts.png" alt="Component class conflict distribution"></a><figcaption>Class conflict and direct-edge evidence</figcaption></figure>
-<figure><a href="figures/near_duplicate_component_cross_split_distribution.png" target="_blank" rel="noopener"><img src="figures/near_duplicate_component_cross_split_distribution.png" alt="Component cross-split distribution"></a><figcaption>Cross-split and direct-edge evidence</figcaption></figure>
-<figure><a href="figures/near_duplicate_graph_overview.png" target="_blank" rel="noopener"><img src="figures/near_duplicate_graph_overview.png" alt="Near Duplicate graph overview"></a><figcaption>Near Duplicate graph overview</figcaption></figure>
-<figure><a href="figures/near_duplicate_component_top_risk_networks.png" target="_blank" rel="noopener"><img src="figures/near_duplicate_component_top_risk_networks.png" alt="Top risk component network graphs"></a><figcaption>Highest-risk component network graphs</figcaption></figure>
+<figure data-figure-reference="figures/near_duplicate_component_size_distribution.png"><a href="figures/near_duplicate_component_size_distribution.png" target="_blank" rel="noopener"><div class="chartAsset" data-chart-asset role="img" aria-label="Near Duplicate connected component size distribution">Embedded graph unavailable.</div></a><figcaption>Component size distribution</figcaption></figure>
+<figure data-figure-reference="figures/near_duplicate_component_class_conflicts.png"><a href="figures/near_duplicate_component_class_conflicts.png" target="_blank" rel="noopener"><div class="chartAsset" data-chart-asset role="img" aria-label="Component class conflict distribution">Embedded graph unavailable.</div></a><figcaption>Class conflict and direct-edge evidence</figcaption></figure>
+<figure data-figure-reference="figures/near_duplicate_component_cross_split_distribution.png"><a href="figures/near_duplicate_component_cross_split_distribution.png" target="_blank" rel="noopener"><div class="chartAsset" data-chart-asset role="img" aria-label="Component cross-split distribution">Embedded graph unavailable.</div></a><figcaption>Cross-split and direct-edge evidence</figcaption></figure>
+<figure data-figure-reference="figures/near_duplicate_graph_overview.png"><a href="figures/near_duplicate_graph_overview.png" target="_blank" rel="noopener"><div class="chartAsset" data-chart-asset role="img" aria-label="Near Duplicate graph overview">Embedded graph unavailable.</div></a><figcaption>Near Duplicate graph overview</figcaption></figure>
+<figure data-figure-reference="figures/near_duplicate_component_top_risk_networks.png"><a href="figures/near_duplicate_component_top_risk_networks.png" target="_blank" rel="noopener"><div class="chartAsset" data-chart-asset role="img" aria-label="Top risk component network graphs">Embedded graph unavailable.</div></a><figcaption>Highest-risk component network graphs</figcaption></figure>
 </section>
 <div class="pagination"><button id="previous">Previous</button><span id="page"></span><button id="next">Next</button></div>
 <section id="cards"></section>
@@ -1516,6 +1654,16 @@ header { background:#0f172a; color:#fff; padding:26px max(20px,calc((100vw - 160
   const state = { page: 0 };
   const $ = (id) => document.getElementById(id);
   const assetUrl = (value) => new URL(value, document.baseURI).href;
+  const hydrateEmbeddedFigures = () => {
+    document.querySelectorAll('[data-figure-reference]').forEach((figure) => {
+      const reference=figure.dataset.figureReference; const anchor=figure.querySelector('a'); const holder=figure.querySelector('[data-chart-asset]'); const asset=data.embeddedFigures[reference];
+      if (anchor) anchor.href=assetUrl(reference);
+      if (!holder) return;
+      if (asset && asset.status==='embedded') { const image=document.createElement('img'); image.src=asset.data_uri; image.alt=holder.getAttribute('aria-label') || 'Embedded dashboard figure'; holder.replaceWith(image); }
+      else { holder.textContent=`Embedded graph unavailable: ${asset && asset.reason ? asset.reason : 'not_embedded'}`; }
+    });
+  };
+  hydrateEmbeddedFigures();
   const controls = ['search','classFilter','crossClassFilter','crossSplitFilter','priorityFilter','sort'].map($);
   const svgNs = 'http://www.w3.org/2000/svg';
   const palette = ['#2563eb','#dc2626','#059669','#7c3aed','#d97706','#0891b2','#be123c','#4d7c0f'];
@@ -1553,9 +1701,9 @@ header { background:#0f172a; color:#fff; padding:26px max(20px,calc((100vw - 160
     wrap.append(svg); const legend=document.createElement('p'); legend.className='legend'; legend.textContent=`Nodes: ${component.node_count} raw images / ${component.canonical_group_count} canonical groups. Direct cross-class pHash edges: ${component.cross_class_near_edge_count}. Direct cross-split pHash edges: ${component.cross_split_near_edge_count}.`; wrap.append(legend); return wrap;
   }
   function memberPanel(member) {
-    const figure=document.createElement('figure'); const availability=member.image_availability || {status:'not_checked'};
-    if (availability.status==='available' || availability.status==='not_checked') { const resourceUrl=assetUrl(member.image_url); const link=document.createElement('a'); link.href=resourceUrl; link.target='_blank'; link.rel='noopener'; const image=document.createElement('img'); image.src=resourceUrl; image.loading='lazy'; image.alt=`MRI image ${member.path}`; image.addEventListener('error', () => { const unavailable=document.createElement('div'); unavailable.className='unavailable'; unavailable.textContent=`Image unavailable: ${member.path}`; link.replaceWith(unavailable); }); link.append(image); figure.append(link); }
-    else { const unavailable=document.createElement('div'); unavailable.className='unavailable'; unavailable.textContent=`Image ${availability.status}: ${member.path}`; figure.append(unavailable); }
+    const figure=document.createElement('figure'); const availability=member.image_availability || {status:'not_checked'}; const resourceUrl=assetUrl(member.image_url); const embedded=data.embeddedImages[member.path];
+    if (embedded && embedded.status==='embedded') { const link=document.createElement('a'); link.href=resourceUrl; link.target='_blank'; link.rel='noopener'; link.title='Open original image in a new tab'; const image=document.createElement('img'); image.src=embedded.data_uri; image.loading='lazy'; image.decoding='async'; image.alt=`MRI image thumbnail ${member.path}`; image.addEventListener('error', () => { const unavailable=document.createElement('div'); unavailable.className='unavailable'; unavailable.textContent=`Embedded thumbnail unavailable: ${member.path}`; link.replaceWith(unavailable); const direct=document.createElement('a'); direct.href=resourceUrl; direct.target='_blank'; direct.rel='noopener'; direct.textContent='Open original image in a new tab'; figure.prepend(direct); }); link.append(image); figure.append(link); }
+    else { const unavailable=document.createElement('div'); unavailable.className='unavailable'; const reason=embedded && embedded.reason ? embedded.reason : availability.status; unavailable.textContent=`Image thumbnail unavailable (${reason}): ${member.path}`; figure.append(unavailable); const direct=document.createElement('a'); direct.href=resourceUrl; direct.target='_blank'; direct.rel='noopener'; direct.textContent='Open original image in a new tab'; figure.append(direct); }
     const caption=document.createElement('figcaption'); const list=document.createElement('dl'); list.className='meta'; [['Path',member.path],['Class',member.class_name],['Original provenance',member.source_provenance],['Proposed split',member.proposed_split || 'Unavailable'],['Exact group ID',member.exact_group_id || 'No exact duplicate group'],['Canonical group ID',member.canonical_group_id],['Role',member.raw_node_role],['Pixel SHA-256',member.pixel_sha256]].forEach(([label,value]) => list.append(...detail(label,value))); caption.append(list); figure.append(caption); return figure;
   }
   function factPanel(component) {
@@ -1587,8 +1735,12 @@ header { background:#0f172a; color:#fff; padding:26px max(20px,calc((100vw - 160
     )
 
 
-def refresh_component_html(html_path: Path) -> None:
-    """Refresh only an existing component gallery from its inert embedded JSON data."""
+def refresh_component_html(
+    html_path: Path,
+    data_root: Path,
+    options: asset_embedding.EmbeddingOptions,
+) -> JsonDict:
+    """Refresh only a component gallery, embedding trusted local assets into its HTML."""
     payload = near_review.read_embedded_dashboard_payload(html_path, "component-data")
     components = payload.get("components")
     metrics = payload.get("metrics")
@@ -1602,9 +1754,21 @@ def refresh_component_html(html_path: Path) -> None:
         or page_size < 1
     ):
         raise ComponentInputError("Existing component dashboard payload has an unsupported schema.")
-    # This explicit mode writes only html_path. It never regenerates components CSV,
-    # component JSON, figures, split artifacts, or source MRI images.
-    write_text_new(html_path, render_html(components, metrics, page_size), overwrite=True)
+    components = normalize_component_html_records(components)
+    before_bytes = html_path.stat().st_size
+    embedded_assets = prepare_component_embedded_assets(components, data_root, options)
+    write_text_new(
+        html_path,
+        render_html(components, metrics, page_size, embedded_assets),
+        overwrite=True,
+    )
+    after_bytes = html_path.stat().st_size
+    return {
+        **embedded_assets["metrics"],
+        "html_size_before_bytes": before_bytes,
+        "html_size_after_bytes": after_bytes,
+        "html_size_delta_bytes": after_bytes - before_bytes,
+    }
 
 
 def component_csv_rows(components: Iterable[JsonDict]) -> list[JsonDict]:
@@ -2051,7 +2215,7 @@ def component_report_records(components: Iterable[JsonDict]) -> list[JsonDict]:
 
 def build_component_review(
     args: argparse.Namespace, paths: JsonDict
-) -> tuple[JsonDict, list[JsonDict], str]:
+) -> tuple[JsonDict, list[JsonDict], list[JsonDict], JsonDict]:
     """Validate immutable evidence and construct every component output in memory."""
     quality = near_review.read_json_object(paths["quality"], "classification_quality_report.json")
     leakage = near_review.read_json_object(paths["leakage"], "leakage_analysis_report.json")
@@ -2139,7 +2303,6 @@ def build_component_review(
         }
 
     html_records = html_components(components, image_status)
-    html_page = render_html(html_records, metrics, args.page_size)
     metadata = {
         "quality_report": artifact_metadata(paths["quality"]),
         "exact_duplicates_csv": artifact_metadata(paths["exact"]),
@@ -2269,7 +2432,7 @@ def build_component_review(
         "outputs": {},
         "completed_at_utc": utc_now(),
     }
-    return report, components, html_page
+    return report, components, html_records, metrics
 
 
 def write_csv_new(path: Path, fieldnames: list[str], rows: Iterable[JsonDict], overwrite: bool) -> None:
@@ -2310,13 +2473,29 @@ def write_json_new(path: Path, payload: JsonDict, overwrite: bool) -> None:
 def write_outputs(
     report: JsonDict,
     components: list[JsonDict],
-    html_page: str,
+    html_records: list[JsonDict],
+    metrics: JsonDict,
     *,
+    data_root: Path,
+    embedding_options: asset_embedding.EmbeddingOptions,
+    page_size: int,
     max_network_components: int,
     overwrite: bool,
 ) -> None:
-    """Persist only additive component outputs after validation has passed."""
+    """Persist component artifacts after embedding bounded trusted local assets in HTML."""
     figures = create_figures(components, max_network_components)
+    embedded_assets = prepare_component_embedded_assets(
+        html_records,
+        data_root,
+        embedding_options,
+    )
+    html_page = render_html(
+        html_records,
+        metrics,
+        page_size=page_size,
+        embedded_assets=embedded_assets,
+    )
+    previous_html_size = COMPONENT_HTML_PATH.stat().st_size if COMPONENT_HTML_PATH.exists() else 0
     write_csv_new(
         COMPONENTS_CSV_PATH,
         component_csv_fieldnames(),
@@ -2324,6 +2503,12 @@ def write_outputs(
         overwrite,
     )
     write_text_new(COMPONENT_HTML_PATH, html_page, overwrite)
+    report["html_asset_embedding"] = {
+        **embedded_assets["metrics"],
+        "html_size_before_bytes": previous_html_size,
+        "html_size_after_bytes": COMPONENT_HTML_PATH.stat().st_size,
+        "html_size_delta_bytes": COMPONENT_HTML_PATH.stat().st_size - previous_html_size,
+    }
     report["outputs"] = {
         "components_csv": project_relative(COMPONENTS_CSV_PATH),
         "component_report_json": project_relative(COMPONENT_REPORT_PATH),
@@ -2351,6 +2536,16 @@ def print_summary(report: JsonDict) -> None:
     print(f"Components CSV: {COMPONENTS_CSV_PATH}")
     print(f"Component report: {COMPONENT_REPORT_PATH}")
     print(f"Component gallery: {COMPONENT_HTML_PATH}")
+    embedding = report.get("html_asset_embedding")
+    if isinstance(embedding, dict):
+        print(
+            "Embedded figures / MRI thumbnails: "
+            f"{embedding['figure_embedded_count']} / {embedding['thumbnail_embedded_count']}"
+        )
+        print(
+            "HTML size before / after: "
+            f"{embedding['html_size_before_bytes']} / {embedding['html_size_after_bytes']} bytes"
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2361,15 +2556,40 @@ def main(argv: list[str] | None = None) -> int:
         ensure_sagemaker_runtime()
         if args.refresh_html_only:
             html_path = resolve_project_path(COMPONENT_HTML_PATH, must_exist=True)
-            refresh_component_html(html_path)
+            data_root = resolve_project_path(args.data_root, must_exist=True, directory=True)
+            summary = refresh_component_html(
+                html_path,
+                data_root,
+                embedding_options_from_args(args),
+            )
             print(f"Near Duplicate component HTML gallery refreshed: {html_path}")
+            print(
+                "Embedded figures / MRI thumbnails: "
+                f"{summary['figure_embedded_count']} / {summary['thumbnail_embedded_count']}"
+            )
+            print(
+                "Embedded binary bytes / cap: "
+                f"{summary['total_binary_bytes']} / {summary['max_total_bytes']}"
+            )
+            print(
+                "Unavailable figures / MRI thumbnails: "
+                f"{summary['figure_unavailable_count']} / {summary['thumbnail_unavailable_count']}"
+            )
+            print(
+                "HTML size before / after: "
+                f"{summary['html_size_before_bytes']} / {summary['html_size_after_bytes']} bytes"
+            )
             return 0
         paths = validate_arguments(args)
-        report, components, html_page = build_component_review(args, paths)
+        report, components, html_records, metrics = build_component_review(args, paths)
         write_outputs(
             report,
             components,
-            html_page,
+            html_records,
+            metrics,
+            data_root=paths["data_root"],
+            embedding_options=embedding_options_from_args(args),
+            page_size=args.page_size,
             max_network_components=args.max_network_components,
             overwrite=args.overwrite_output,
         )
