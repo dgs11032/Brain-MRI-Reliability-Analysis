@@ -17,11 +17,12 @@ import json
 import logging
 import os
 import stat
+import tempfile
 from html.parser import HTMLParser
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 from urllib.parse import quote
 
 import dashboard_asset_embedding as asset_embedding
@@ -236,6 +237,15 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         default=PLANNED_CROSS_SPLIT_REVIEW_PATH,
     )
     parser.add_argument("--data-root", type=Path, default=DATA_ROOT)
+    parser.add_argument(
+        "--review-queue",
+        type=Path,
+        default=REVIEW_QUEUE_PATH,
+        help=(
+            "Existing Near Duplicate review queue to read only when refreshing HTML. "
+            "Its decision fields are merged into the dashboard without changing the queue."
+        ),
+    )
     parser.add_argument("--page-size", type=int, default=DEFAULT_PAGE_SIZE)
     parser.add_argument("--max-gallery-pairs", type=int, default=DEFAULT_MAX_GALLERY_PAIRS)
     parser.add_argument("--max-image-pixels", type=int, default=DEFAULT_MAX_IMAGE_PIXELS)
@@ -398,6 +408,17 @@ def validate_arguments(args: argparse.Namespace) -> JsonDict:
     outputs = [resolve_project_path(path, must_exist=False) for path in output_paths()]
     if any(not is_within(REPORTS_DIR, path) for path in outputs):
         raise ReviewInputError("Review outputs must remain below reports/.")
+    if args.overwrite_output and REVIEW_QUEUE_PATH.exists():
+        has_reviewer_work = review_queue_has_human_decisions(REVIEW_QUEUE_PATH)
+        detail = (
+            " The queue contains reviewer-managed work."
+            if has_reviewer_work
+            else " The queue has no recorded reviewer work, but it is still preserved."
+        )
+        raise ReviewInputError(
+            "Refusing to overwrite an existing Near Duplicate review queue." + detail
+            + " Use the Data Integrity Review ledger and HTML refresh workflow instead."
+        )
     if not args.overwrite_output:
         existing = [path for path in outputs if path.exists()]
         if existing:
@@ -489,6 +510,47 @@ def read_csv_rows(path: Path, required: set[str], label: str) -> list[dict[str, 
         if missing:
             raise ReviewInputError(f"{label} is missing required columns: {', '.join(missing)}")
         return list(reader)
+
+
+def review_queue_has_human_decisions(path: Path) -> bool:
+    """Fail closed when an existing pair queue contains reviewer-managed work.
+
+    A final decision is not the only reviewer artifact worth preserving. Notes,
+    reviewer identity, timestamps, and a non-pending status may record work that has
+    not reached a final decision, so regeneration must refuse to replace the queue
+    when any of those fields is populated.
+    """
+    if not path.exists():
+        return False
+    if path.is_symlink() or not path.is_file():
+        raise ReviewInputError(f"Review queue is not a regular file: {path}")
+    reviewer_fields = {
+        "pair_id",
+        "review_status",
+        "reviewer_decision",
+        "reviewer_notes",
+        "reviewer_id",
+        "reviewed_at_utc",
+    }
+    rows = read_csv_rows(path, reviewer_fields, "near_duplicate_review_queue.csv")
+    for row_number, row in enumerate(rows, start=2):
+        pair_id = (row.get("pair_id") or "").strip()
+        if not pair_id:
+            raise ReviewInputError(f"Review queue row {row_number} is missing pair_id.")
+        decision = validate_reviewer_decision(
+            row.get("reviewer_decision"), allow_blank=True
+        )
+        if decision:
+            return True
+        if any(
+            (row.get(field) or "").strip()
+            for field in ("reviewer_notes", "reviewer_id", "reviewed_at_utc")
+        ):
+            return True
+        status = (row.get("review_status") or "").strip()
+        if status and status != "pending":
+            return True
+    return False
 
 
 def validate_base_provenance(
@@ -816,6 +878,8 @@ def enrich_candidates(
         record["review_status"] = "pending"
         record["reviewer_decision"] = ""
         record["reviewer_notes"] = ""
+        record["reviewer_id"] = ""
+        record["reviewed_at_utc"] = ""
         enriched.append(record)
     return sorted_review_candidates(enriched)
 
@@ -1245,6 +1309,38 @@ def prepare_review_embedded_assets(
         raise ReviewInputError(f"Could not prepare embedded dashboard assets: {exception}") from exception
 
 
+def preserve_previously_embedded_assets_or_fail(
+    previous_payload: Mapping[str, Any], refreshed_assets: Mapping[str, Any]
+) -> None:
+    """Refuse an HTML refresh that would replace working Data URIs with placeholders.
+
+    A refresh is allowed to improve unavailable assets, but not to silently discard a
+    previously embedded thumbnail or figure because the source became unavailable or
+    a tighter budget was supplied. The caller has not written the HTML when this
+    validation fails, so the prior self-contained dashboard remains intact.
+    """
+    asset_sections = (
+        ("embeddedFigures", "figures"),
+        ("embeddedImages", "images"),
+    )
+    for payload_key, refreshed_key in asset_sections:
+        previous = previous_payload.get(payload_key, {})
+        refreshed = refreshed_assets.get(refreshed_key)
+        if not isinstance(previous, dict) or not isinstance(refreshed, dict):
+            raise ReviewInputError("Existing dashboard has an unsupported embedded asset schema.")
+        for reference, previous_asset in previous.items():
+            if not isinstance(previous_asset, dict):
+                raise ReviewInputError("Existing dashboard has an invalid embedded asset entry.")
+            if previous_asset.get("status") != "embedded":
+                continue
+            refreshed_asset = refreshed.get(reference)
+            if not isinstance(refreshed_asset, dict) or refreshed_asset.get("status") != "embedded":
+                raise ReviewInputError(
+                    "Refusing HTML refresh because a previously embedded asset cannot be "
+                    f"regenerated: {reference}"
+                )
+
+
 def html_candidate(record: JsonDict, image_status: dict[str, JsonDict]) -> JsonDict:
     """Build a JSON-safe HTML record with explicit image availability metadata."""
     output = dict(record)
@@ -1253,6 +1349,103 @@ def html_candidate(record: JsonDict, image_status: dict[str, JsonDict]) -> JsonD
         output[f"image_{side}_url"] = image_url(path)
         output[f"image_{side}_availability"] = image_status.get(path, {"status": "not_checked"})
     return output
+
+
+def validate_reviewer_decision(value: Any, *, allow_blank: bool = False) -> str:
+    """Validate an explicit human decision without inferring one from pHash evidence."""
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise ReviewInputError("reviewer_decision must be text.")
+    decision = value.strip()
+    if not decision and allow_blank:
+        return ""
+    if decision not in ALLOWED_REVIEWER_DECISIONS:
+        allowed = ", ".join(ALLOWED_REVIEWER_DECISIONS)
+        raise ReviewInputError(f"reviewer_decision must be one of: {allowed}.")
+    return decision
+
+
+def validate_reviewer_timestamp(value: Any, *, allow_blank: bool = False) -> str:
+    """Require an explicit UTC review time before treating a queue decision as final."""
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise ReviewInputError("reviewed_at_utc must be text.")
+    timestamp = value.strip()
+    if not timestamp and allow_blank:
+        return ""
+    if not timestamp.endswith("Z"):
+        raise ReviewInputError("reviewed_at_utc must use an explicit UTC Z suffix.")
+    try:
+        parsed = datetime.fromisoformat(timestamp[:-1] + "+00:00")
+    except ValueError as exception:
+        raise ReviewInputError("reviewed_at_utc is not ISO-8601 UTC.") from exception
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise ReviewInputError("reviewed_at_utc must be UTC.")
+    return timestamp
+
+
+def merge_review_queue_decisions(
+    records: Iterable[JsonDict], queue_path: Path
+) -> list[JsonDict]:
+    """Read companion queue decisions without rewriting its evidence or reviewer fields.
+
+    An HTML refresh may use the existing persistent pair queue to show current review
+    progress.  The queue is accepted only when its IDs exactly cover the dashboard
+    candidates; image paths, classes, priority, hashes, and split evidence always
+    remain from the already-validated dashboard payload.
+    """
+    record_list = list(records)
+    expected_ids = {record.get("pair_id") for record in record_list}
+    if not all(isinstance(pair_id, str) and pair_id for pair_id in expected_ids):
+        raise ReviewInputError("Dashboard candidates are missing valid pair IDs.")
+    required = {
+        "pair_id",
+        "review_status",
+        "reviewer_decision",
+        "reviewer_notes",
+        "reviewer_id",
+        "reviewed_at_utc",
+    }
+    rows = read_csv_rows(queue_path, required, "near_duplicate_review_queue.csv")
+    queue_by_id: dict[str, JsonDict] = {}
+    for row_number, row in enumerate(rows, start=2):
+        pair_id = (row.get("pair_id") or "").strip()
+        if not pair_id or pair_id in queue_by_id:
+            raise ReviewInputError(
+                f"Review queue row {row_number} has a missing or duplicate pair_id."
+            )
+        if pair_id not in expected_ids:
+            raise ReviewInputError(
+                f"Review queue row {row_number} references an unknown pair_id: {pair_id}."
+            )
+        reviewer_decision = validate_reviewer_decision(
+            row.get("reviewer_decision"), allow_blank=True
+        )
+        reviewed_at_utc = validate_reviewer_timestamp(
+            row.get("reviewed_at_utc"), allow_blank=not bool(reviewer_decision)
+        )
+        queue_by_id[pair_id] = {
+            "review_status": (row.get("review_status") or "").strip() or "pending",
+            "reviewer_decision": reviewer_decision,
+            "reviewer_notes": row.get("reviewer_notes") or "",
+            "reviewer_id": row.get("reviewer_id") or "",
+            "reviewed_at_utc": reviewed_at_utc,
+        }
+    if set(queue_by_id) != expected_ids:
+        missing = sorted(expected_ids - set(queue_by_id))
+        raise ReviewInputError(
+            "Review queue does not cover every dashboard candidate: " + ", ".join(missing[:10])
+        )
+
+    merged: list[JsonDict] = []
+    for record in record_list:
+        output = dict(record)
+        output.update(queue_by_id[record["pair_id"]])
+        output["review_state_source"] = "near_duplicate_review_queue"
+        merged.append(output)
+    return merged
 
 
 def normalize_review_html_records(records: Iterable[JsonDict]) -> list[JsonDict]:
@@ -1279,6 +1472,13 @@ def normalize_review_html_records(records: Iterable[JsonDict]) -> list[JsonDict]
             output[f"image_{side}_availability"] = (
                 availability if isinstance(availability, dict) else {"status": "not_checked"}
             )
+        output["reviewer_decision"] = validate_reviewer_decision(
+            output.get("reviewer_decision"), allow_blank=True
+        )
+        output["review_status"] = str(output.get("review_status") or "pending").strip() or "pending"
+        output["reviewer_notes"] = str(output.get("reviewer_notes") or "")
+        output["reviewer_id"] = str(output.get("reviewer_id") or "")
+        output["reviewed_at_utc"] = str(output.get("reviewed_at_utc") or "")
         normalized.append(output)
     return normalized
 
@@ -1324,7 +1524,7 @@ header {{ padding:24px max(20px,calc((100vw - 1500px)/2)); background:#0f172a; c
 </style>
 </head>
 <body>
-<header><h1>NeuroScope AI · Near Duplicate Review</h1><div class=\"note\">pHash results are manual-review candidates only. This gallery does not delete images, change labels, merge Exact Duplicate groups, or alter the split plan. Persistent decisions belong in the CSV review queue. Allowed reviewer decisions: {html.escape(decisions)}.</div></header>
+<header><h1>NeuroScope AI · Near Duplicate Review</h1><div class=\"note\">pHash results are manual-review candidates only. This gallery does not delete images, change labels, merge Exact Duplicate groups, or alter the split plan. The review summary distinguishes automatic candidates from reviewer decisions. Refreshing this HTML with its companion CSV imports decision fields read-only. Allowed reviewer decisions: {html.escape(decisions)}.</div></header>
 <main>
 <section class=\"controls\">
 <label>Search<input id=\"search\" placeholder=\"ID, path, class, SHA\"></label>
@@ -1335,7 +1535,7 @@ header {{ padding:24px max(20px,calc((100vw - 1500px)/2)); background:#0f172a; c
 <label>Priority<select id=\"priorityFilter\"><option value=\"\">All priorities</option></select></label>
 <label>Sort<select id=\"sort\"><option value=\"priority\">Review priority</option><option value=\"distance\">Hamming distance</option><option value=\"candidate\">Candidate ID</option></select></label>
 </section>
-<section class=\"summary\" id=\"summary\"></section>
+<section class=\"summary\" id=\"summary\" aria-live=\"polite\"></section>
 <section class=\"charts\" aria-label=\"Review summary charts\">
 <figure data-figure-reference=\"figures/near_duplicate_review_hamming_distance.png\"><a href=\"figures/near_duplicate_review_hamming_distance.png\" target=\"_blank\" rel=\"noopener\"><div class=\"chartAsset\" data-chart-asset role=\"img\" aria-label=\"Near Duplicate Hamming distance distribution\">Embedded graph unavailable.</div></a><figcaption>Hamming distance distribution</figcaption></figure>
 <figure data-figure-reference=\"figures/near_duplicate_review_cross_split_distribution.png\"><a href=\"figures/near_duplicate_review_cross_split_distribution.png\" target=\"_blank\" rel=\"noopener\"><div class=\"chartAsset\" data-chart-asset role=\"img\" aria-label=\"Cross-split Near Duplicate distribution\">Embedded graph unavailable.</div></a><figcaption>Cross-split candidate distribution</figcaption></figure>
@@ -1387,6 +1587,25 @@ header {{ padding:24px max(20px,calc((100vw - 1500px)/2)); background:#0f172a; c
     return rows;
   }}
   function detail(label,value) {{ const dt=document.createElement('dt'); dt.textContent=label; const dd=document.createElement('dd'); dd.textContent=value ?? 'Unavailable'; return [dt,dd]; }}
+  const supportedDecision = (candidate) => {{
+    const decision=String(candidate.reviewer_decision || '').trim();
+    return data.allowedDecisions.includes(decision) ? decision : '';
+  }};
+  const reviewStats = (records) => {{
+    const stats={{ total:records.length, reviewed:0, pending:0, pendingP1:0, sameImageVariant:0, likelyRelated:0, distinctImages:0, uncertain:0, crossClass:0, unresolvedCrossClass:0, crossSplit:0, nonDistinctCrossSplit:0 }};
+    records.forEach(candidate => {{
+      const decision=supportedDecision(candidate);
+      if (decision) stats.reviewed+=1; else stats.pending+=1;
+      if (candidate.review_priority===1 && !decision) stats.pendingP1+=1;
+      if (decision==='same_image_variant') stats.sameImageVariant+=1;
+      if (decision==='likely_related') stats.likelyRelated+=1;
+      if (decision==='distinct_images') stats.distinctImages+=1;
+      if (decision==='uncertain') stats.uncertain+=1;
+      if (candidate.cross_class) {{ stats.crossClass+=1; if (decision!=='distinct_images') stats.unresolvedCrossClass+=1; }}
+      if (candidate.cross_split_for_review) {{ stats.crossSplit+=1; if (decision!=='distinct_images') stats.nonDistinctCrossSplit+=1; }}
+    }});
+    return stats;
+  }};
   function imagePanel(candidate,side) {{
     const figure=document.createElement('figure'); const sourcePath=candidate[`image_${{side}}_path`]; const availability=candidate[`image_${{side}}_availability`] || {{status:'not_checked'}}; const resourceUrl=assetUrl(candidate[`image_${{side}}_url`]); const embedded=data.embeddedImages[sourcePath];
     if (embedded && embedded.status==='embedded') {{
@@ -1408,10 +1627,11 @@ header {{ padding:24px max(20px,calc((100vw - 1500px)/2)); background:#0f172a; c
       const card=document.createElement('article'); card.className=`card p${{candidate.review_priority}}`;
       const head=document.createElement('div'); head.className='cardHead';
       const title=document.createElement('strong'); title.textContent=candidate.pair_id; head.append(title);
-      [['priority',`P${{candidate.review_priority}} · ${{candidate.review_priority_label}}`],['badge',`pHash distance ${{candidate.hamming_distance}}`],['badge',`similarity ${{candidate.similarity}}`],['badge',`cross-split ${{candidate.cross_split_for_review}}`],['badge',`cross-class ${{candidate.cross_class}}`],['badge',`plan ${{candidate.plan_enrichment_status}}`]].forEach(([klass,text]) => {{ const badge=document.createElement('span'); badge.className=`badge ${{klass}}`; badge.textContent=text; head.append(badge); }});
+      const decision=supportedDecision(candidate);
+      [['priority',`P${{candidate.review_priority}} · ${{candidate.review_priority_label}}`],['badge',`pHash distance ${{candidate.hamming_distance}}`],['badge',`similarity ${{candidate.similarity}}`],['badge',`cross-split ${{candidate.cross_split_for_review}}`],['badge',`cross-class ${{candidate.cross_class}}`],['badge',`review ${{candidate.review_status || 'pending'}}`],['badge',decision ? `decision ${{decision}}` : 'decision pending'],['badge',`plan ${{candidate.plan_enrichment_status}}`]].forEach(([klass,text]) => {{ const badge=document.createElement('span'); badge.className=`badge ${{klass}}`; badge.textContent=text; head.append(badge); }});
       card.append(head); const images=document.createElement('div'); images.className='images'; images.append(imagePanel(candidate,'a'),imagePanel(candidate,'b')); card.append(images); cards.append(card);
     }});
-    const metrics=data.metrics; $('summary').replaceChildren(); [['Filtered candidates',rows.length],['All candidates',metrics.candidate_count],['Cross-class',metrics.cross_class_candidate_count],['Cross-split review',metrics.cross_split_for_review_candidate_count]].forEach(([label,value]) => {{ const item=document.createElement('span'); item.textContent=`${{label}}: ${{value}}`; $('summary').append(item); }});
+    const metrics=data.metrics; const allStats=reviewStats(data.candidates); const filteredStats=reviewStats(rows); $('summary').replaceChildren(); [['Filtered candidates',rows.length],['All candidates',metrics.candidate_count],['Review progress',`${{allStats.reviewed}} reviewed / ${{allStats.pending}} pending`],['Pending P1 reviews',allStats.pendingP1],['Confirmed same-image variants',allStats.sameImageVariant],['Confirmed distinct images',allStats.distinctImages],['Likely related',allStats.likelyRelated],['Uncertain decisions',allStats.uncertain],['Cross-class candidates / unresolved',`${{allStats.crossClass}} / ${{allStats.unresolvedCrossClass}}`],['Cross-split candidates / non-distinct risk',`${{allStats.crossSplit}} / ${{allStats.nonDistinctCrossSplit}}`],['Filtered reviewed / pending',`${{filteredStats.reviewed}} / ${{filteredStats.pending}}`]].forEach(([label,value]) => {{ const item=document.createElement('span'); item.textContent=`${{label}}: ${{value}}`; $('summary').append(item); }});
     $('page').textContent=`Page ${{state.page+1}} / ${{pageCount}} · showing ${{visible.length}} of ${{rows.length}}`;
     $('previous').disabled=$('previousBottom').disabled=state.page===0; $('next').disabled=$('nextBottom').disabled=state.page>=pageCount-1;
   }}
@@ -1428,9 +1648,13 @@ def refresh_review_html(
     html_path: Path,
     data_root: Path,
     options: asset_embedding.EmbeddingOptions,
+    review_queue_path: Path | None = None,
 ) -> JsonDict:
-    """Refresh only an existing gallery, embedding trusted local assets into its HTML."""
+    """Refresh HTML and optionally import companion queue decisions without writing them."""
+    expected_sha256 = sha256_file(html_path)
     payload = read_embedded_dashboard_payload(html_path, "review-data")
+    if sha256_file(html_path) != expected_sha256:
+        raise ReviewInputError("Dashboard changed while its refresh payload was being read.")
     candidates = payload.get("candidates")
     metrics = payload.get("metrics")
     page_size = payload.get("pageSize")
@@ -1444,12 +1668,15 @@ def refresh_review_html(
     ):
         raise ReviewInputError("Existing Near Duplicate dashboard payload has an unsupported schema.")
     candidates = normalize_review_html_records(candidates)
+    if review_queue_path is not None:
+        candidates = merge_review_queue_decisions(candidates, review_queue_path)
     before_bytes = html_path.stat().st_size
     embedded_assets = prepare_review_embedded_assets(candidates, data_root, options)
-    write_text_new(
+    preserve_previously_embedded_assets_or_fail(payload, embedded_assets)
+    write_refreshed_html_if_unchanged(
         html_path,
         render_html(candidates, metrics, page_size, embedded_assets),
-        overwrite=True,
+        expected_sha256,
     )
     after_bytes = html_path.stat().st_size
     return {
@@ -1484,18 +1711,58 @@ def queue_rows(candidates: Iterable[JsonDict]) -> list[JsonDict]:
                 "review_priority": candidate["review_priority"],
                 "review_priority_label": candidate["review_priority_label"],
                 "priority_rule_version": candidate["priority_rule_version"],
-                "review_status": "pending",
-                "reviewer_decision": "",
-                "reviewer_notes": "",
-                "reviewer_id": "",
-                "reviewed_at_utc": "",
+                "review_status": candidate.get("review_status", "pending") or "pending",
+                "reviewer_decision": validate_reviewer_decision(
+                    candidate.get("reviewer_decision"), allow_blank=True
+                ),
+                "reviewer_notes": candidate.get("reviewer_notes", "") or "",
+                "reviewer_id": candidate.get("reviewer_id", "") or "",
+                "reviewed_at_utc": candidate.get("reviewed_at_utc", "") or "",
             }
         )
     return rows
 
 
+def write_review_queue_new(
+    path: Path, fieldnames: list[str], rows: Iterable[JsonDict]
+) -> None:
+    """Create the persistent review queue exactly once without replacing any queue.
+
+    The hard-link publication step is an atomic create-if-absent operation on the
+    reports filesystem. If a reviewer creates or changes a queue after preflight,
+    publication fails rather than replacing that file. Other generated dashboard
+    artifacts may be refreshed separately, but this decision-bearing queue is never
+    an overwrite target.
+    """
+    if path.exists():
+        raise ReviewInputError(f"Refusing to overwrite existing review queue: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        newline="",
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+        delete=False,
+    ) as output:
+        temporary = Path(output.name)
+        writer = csv.DictWriter(output, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    try:
+        os.link(temporary, path)
+    except FileExistsError as exception:
+        raise ReviewInputError(
+            "Refusing to overwrite a review queue created during generation: "
+            f"{path}"
+        ) from exception
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def write_csv_new(path: Path, fieldnames: list[str], rows: Iterable[JsonDict], overwrite: bool) -> None:
-    """Write a new review queue atomically while protecting prior reviewer work."""
+    """Write a generic review-sidecar CSV atomically without implicit replacement."""
     if path.exists() and not overwrite:
         raise ReviewInputError(f"Refusing to overwrite existing review output: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1505,6 +1772,51 @@ def write_csv_new(path: Path, fieldnames: list[str], rows: Iterable[JsonDict], o
         writer.writeheader()
         writer.writerows(rows)
     temporary.replace(path)
+
+
+def write_refreshed_html_if_unchanged(
+    path: Path, text: str, expected_sha256: str
+) -> None:
+    """Publish a refresh only if the dashboard did not change after it was read.
+
+    Refresh operations cooperate through an exclusive advisory lock on the current
+    HTML inode. They recheck a content hash while holding that lock, so a stale
+    refresh cannot overwrite a newer dashboard that has gained embedded Data URIs
+    or newer review-state payload. A unique temporary file avoids shared ``.tmp``
+    races between concurrent refreshes.
+    """
+    if path.is_symlink() or not path.is_file():
+        raise ReviewInputError(f"Dashboard HTML is not a regular file: {path}")
+    try:
+        import fcntl
+    except ImportError as exception:  # pragma: no cover - supported SageMaker/macOS runtimes.
+        raise ReviewInputError("Dashboard refresh requires advisory file-lock support.") from exception
+    with path.open("rb") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        temporary: Path | None = None
+        try:
+            if sha256_file(path) != expected_sha256:
+                raise ReviewInputError(
+                    "Dashboard changed during refresh; refusing to replace newer HTML."
+                )
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="",
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                dir=path.parent,
+                delete=False,
+            ) as output:
+                temporary = Path(output.name)
+                output.write(text)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary.replace(path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
 def write_text_new(path: Path, text: str, overwrite: bool) -> None:
@@ -1681,7 +1993,6 @@ def write_outputs(
     html_page = render_html(html_records, metrics, page_size, embedded_assets)
     previous_html_size = REVIEW_HTML_PATH.stat().st_size if REVIEW_HTML_PATH.exists() else 0
     rows = queue_rows(html_records)
-    write_csv_new(REVIEW_QUEUE_PATH, queue_fields, rows, overwrite)
     write_text_new(REVIEW_HTML_PATH, html_page, overwrite)
     report["html_asset_embedding"] = {
         **embedded_assets["metrics"],
@@ -1695,6 +2006,7 @@ def write_outputs(
         "figures": figures,
     }
     write_json_new(REVIEW_REPORT_PATH, report, overwrite)
+    write_review_queue_new(REVIEW_QUEUE_PATH, queue_fields, rows)
 
 
 def print_summary(report: JsonDict) -> None:
@@ -1728,10 +2040,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.refresh_html_only:
             html_path = resolve_project_path(REVIEW_HTML_PATH, must_exist=True)
             data_root = resolve_project_path(args.data_root, must_exist=True, directory=True)
+            review_queue_path = resolve_project_path(args.review_queue, must_exist=False)
+            if review_queue_path.exists() and not review_queue_path.is_file():
+                raise ReviewInputError(
+                    f"Review queue is not a regular file: {review_queue_path}"
+                )
             summary = refresh_review_html(
                 html_path,
                 data_root,
                 embedding_options_from_args(args),
+                review_queue_path=review_queue_path if review_queue_path.is_file() else None,
             )
             print(f"Near Duplicate HTML gallery refreshed: {html_path}")
             print(

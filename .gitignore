@@ -90,6 +90,10 @@ reports/near_duplicate_review.html
 reports/near_duplicate_review_queue.csv
 reports/near_duplicate_review_report.json
 
+# Generated Data Integrity Review artifacts
+reports/data_integrity_summary.json
+reports/data_integrity_review_decisions.csv
+
 runs/
 logs/
 metrics/

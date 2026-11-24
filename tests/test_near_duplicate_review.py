@@ -401,6 +401,336 @@ class NearDuplicateReviewTests(unittest.TestCase):
             self.assertEqual(csv_path.read_text(encoding="utf-8"), "reviewer decision\npreserved\n")
             self.assertEqual(json_path.read_text(encoding="utf-8"), '{"status":"preserved"}\n')
 
+    def test_html_refresh_preserves_existing_embedded_assets_or_fails_without_writing(self) -> None:
+        """A failed asset refresh leaves a previously self-contained gallery untouched."""
+        candidates = review.enrich_candidates(
+            [
+                review.parse_near_candidates(
+                    [
+                        self._near_row(
+                            candidate_id="near_00005",
+                            path_a="Training/class_a/a.jpg",
+                            path_b="Testing/class_a/b.jpg",
+                            class_a="class_a",
+                            class_b="class_a",
+                            split_a="Training",
+                            split_b="Testing",
+                            cross_class="False",
+                            train_test_candidate="True",
+                            hamming_distance="2",
+                        )
+                    ]
+                )[0]
+            ],
+            {},
+            plan_by_path=None,
+        )
+        embedded_assets = {
+            "figures": {},
+            "images": {
+                "Training/class_a/a.jpg": {
+                    "status": "embedded",
+                    "data_uri": "data:image/jpeg;base64,amVwZw==",
+                    "byte_count": 4,
+                    "width": 1,
+                    "height": 1,
+                }
+            },
+            "metrics": {},
+        }
+        with TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            html_path = directory / "near_duplicate_review.html"
+            html_path.write_text(
+                review.render_html(
+                    candidates, review.review_metrics(candidates), 25, embedded_assets
+                ),
+                encoding="utf-8",
+            )
+            before = html_path.read_bytes()
+
+            with self.assertRaises(review.ReviewInputError):
+                review.refresh_review_html(
+                    html_path,
+                    directory / "data" / "raw" / "classification",
+                    review.asset_embedding.EmbeddingOptions(),
+                )
+
+            self.assertEqual(html_path.read_bytes(), before)
+
+    def test_html_refresh_refuses_to_replace_newer_dashboard_content(self) -> None:
+        """A stale refresh cannot overwrite content written after its payload snapshot."""
+        candidates = review.enrich_candidates(
+            [
+                review.parse_near_candidates(
+                    [
+                        self._near_row(
+                            candidate_id="near_00008",
+                            path_a="Training/class_a/a.jpg",
+                            path_b="Testing/class_a/b.jpg",
+                            class_a="class_a",
+                            class_b="class_a",
+                            split_a="Training",
+                            split_b="Testing",
+                            cross_class="False",
+                            train_test_candidate="True",
+                            hamming_distance="2",
+                        )
+                    ]
+                )[0]
+            ],
+            {},
+            plan_by_path=None,
+        )
+        with TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            html_path = directory / "near_duplicate_review.html"
+            html_path.write_text(
+                review.render_html(candidates, review.review_metrics(candidates), 25),
+                encoding="utf-8",
+            )
+            newer_content = "<html><body>newer dashboard</body></html>"
+
+            def publish_newer_dashboard(*_args: object, **_kwargs: object) -> None:
+                html_path.write_text(newer_content, encoding="utf-8")
+
+            with patch.object(
+                review,
+                "preserve_previously_embedded_assets_or_fail",
+                side_effect=publish_newer_dashboard,
+            ), self.assertRaises(review.ReviewInputError):
+                review.refresh_review_html(
+                    html_path,
+                    directory / "data" / "raw" / "classification",
+                    review.asset_embedding.EmbeddingOptions(),
+                )
+
+            self.assertEqual(html_path.read_text(encoding="utf-8"), newer_content)
+
+    def test_dashboard_summary_merges_existing_queue_decisions_read_only(self) -> None:
+        """Refreshing the gallery displays queue decisions without changing the CSV."""
+        candidates = review.enrich_candidates(
+            [
+                review.parse_near_candidates(
+                    [
+                        self._near_row(
+                            candidate_id="near_00003",
+                            path_a="Training/class_a/a.jpg",
+                            path_b="Testing/class_b/b.jpg",
+                            class_a="class_a",
+                            class_b="class_b",
+                            split_a="Training",
+                            split_b="Testing",
+                            cross_class="True",
+                            train_test_candidate="True",
+                            hamming_distance="0",
+                        )
+                    ]
+                )[0]
+            ],
+            {},
+            plan_by_path=None,
+        )
+        metrics = review.review_metrics(candidates)
+        with TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            html_path = directory / "near_duplicate_review.html"
+            queue_path = directory / "near_duplicate_review_queue.csv"
+            rows = review.queue_rows(candidates)
+            rows[0]["review_status"] = "reviewed"
+            rows[0]["reviewer_decision"] = "same_image_variant"
+            rows[0]["reviewer_notes"] = "reviewed from the existing queue"
+            rows[0]["reviewer_id"] = "reviewer-1"
+            rows[0]["reviewed_at_utc"] = "2027-01-01T00:00:00Z"
+            review.write_csv_new(queue_path, list(rows[0]), rows, overwrite=False)
+            queue_before = queue_path.read_bytes()
+            html_path.write_text(review.render_html(candidates, metrics, 25), encoding="utf-8")
+
+            review.refresh_review_html(
+                html_path,
+                directory / "data" / "raw" / "classification",
+                review.asset_embedding.EmbeddingOptions(),
+                review_queue_path=queue_path,
+            )
+
+            page = html_path.read_text(encoding="utf-8")
+            payload = review.read_embedded_dashboard_payload(html_path, "review-data")
+            self.assertIn("reviewStats", page)
+            self.assertIn("Review progress", page)
+            self.assertIn("Pending P1 reviews", page)
+            self.assertIn("Confirmed same-image variants", page)
+            self.assertIn("Uncertain decisions", page)
+            self.assertIn("Cross-class candidates / unresolved", page)
+            self.assertIn("Cross-split candidates / non-distinct risk", page)
+            self.assertEqual(payload["candidates"][0]["reviewer_decision"], "same_image_variant")
+            self.assertEqual(payload["candidates"][0]["review_status"], "reviewed")
+            self.assertEqual(queue_path.read_bytes(), queue_before)
+
+    def test_existing_reviewer_work_blocks_queue_replacement_guard(self) -> None:
+        """Any staged reviewer field makes the overwrite guard fail closed."""
+        candidates = review.enrich_candidates(
+            [
+                review.parse_near_candidates(
+                    [
+                        self._near_row(
+                            candidate_id="near_00004",
+                            path_a="Training/class_a/a.jpg",
+                            path_b="Testing/class_a/b.jpg",
+                            class_a="class_a",
+                            class_b="class_a",
+                            split_a="Training",
+                            split_b="Testing",
+                            cross_class="False",
+                            train_test_candidate="True",
+                            hamming_distance="2",
+                        )
+                    ]
+                )[0]
+            ],
+            {},
+            plan_by_path=None,
+        )
+        with TemporaryDirectory() as temporary_directory:
+            queue_path = Path(temporary_directory) / "near_duplicate_review_queue.csv"
+            rows = review.queue_rows(candidates)
+            self.assertFalse(review.review_queue_has_human_decisions(queue_path))
+            rows[0]["reviewer_notes"] = "staged review notes"
+            review.write_csv_new(queue_path, list(rows[0]), rows, overwrite=False)
+            self.assertTrue(review.review_queue_has_human_decisions(queue_path))
+            rows[0]["reviewer_notes"] = ""
+            rows[0]["review_status"] = "in_progress"
+            review.write_csv_new(queue_path, list(rows[0]), rows, overwrite=True)
+            self.assertTrue(review.review_queue_has_human_decisions(queue_path))
+
+    def test_queue_publication_never_replaces_an_existing_queue(self) -> None:
+        """Atomic review-queue publication fails instead of replacing a late queue."""
+        candidates = review.enrich_candidates(
+            [
+                review.parse_near_candidates(
+                    [
+                        self._near_row(
+                            candidate_id="near_00006",
+                            path_a="Training/class_a/a.jpg",
+                            path_b="Testing/class_a/b.jpg",
+                            class_a="class_a",
+                            class_b="class_a",
+                            split_a="Training",
+                            split_b="Testing",
+                            cross_class="False",
+                            train_test_candidate="True",
+                            hamming_distance="2",
+                        )
+                    ]
+                )[0]
+            ],
+            {},
+            plan_by_path=None,
+        )
+        with TemporaryDirectory() as temporary_directory:
+            queue_path = Path(temporary_directory) / "near_duplicate_review_queue.csv"
+            rows = review.queue_rows(candidates)
+            review.write_review_queue_new(queue_path, list(rows[0]), rows)
+            before = queue_path.read_bytes()
+            rows[0]["reviewer_notes"] = "created after preflight"
+
+            with self.assertRaises(review.ReviewInputError):
+                review.write_review_queue_new(queue_path, list(rows[0]), rows)
+
+            self.assertEqual(queue_path.read_bytes(), before)
+
+    def test_pair_dashboard_rejects_final_decision_without_utc_timestamp(self) -> None:
+        """A queue decision cannot be rendered as final without its review timestamp."""
+        candidates = review.enrich_candidates(
+            [
+                review.parse_near_candidates(
+                    [
+                        self._near_row(
+                            candidate_id="near_00007",
+                            path_a="Training/class_a/a.jpg",
+                            path_b="Testing/class_a/b.jpg",
+                            class_a="class_a",
+                            class_b="class_a",
+                            split_a="Training",
+                            split_b="Testing",
+                            cross_class="False",
+                            train_test_candidate="True",
+                            hamming_distance="2",
+                        )
+                    ]
+                )[0]
+            ],
+            {},
+            plan_by_path=None,
+        )
+        with TemporaryDirectory() as temporary_directory:
+            queue_path = Path(temporary_directory) / "near_duplicate_review_queue.csv"
+            rows = review.queue_rows(candidates)
+            rows[0]["reviewer_decision"] = "uncertain"
+            review.write_csv_new(queue_path, list(rows[0]), rows, overwrite=False)
+
+            with self.assertRaises(review.ReviewInputError):
+                review.merge_review_queue_decisions(candidates, queue_path)
+
+    def test_queue_is_published_only_after_html_and_report_are_ready(self) -> None:
+        """A failed queue publication cannot strand a queue without its sidecars."""
+        candidates = review.enrich_candidates(
+            [
+                review.parse_near_candidates(
+                    [
+                        self._near_row(
+                            candidate_id="near_00009",
+                            path_a="Training/class_a/a.jpg",
+                            path_b="Testing/class_a/b.jpg",
+                            class_a="class_a",
+                            class_b="class_a",
+                            split_a="Training",
+                            split_b="Testing",
+                            cross_class="False",
+                            train_test_candidate="True",
+                            hamming_distance="2",
+                        )
+                    ]
+                )[0]
+            ],
+            {},
+            plan_by_path=None,
+        )
+        metrics = review.review_metrics(candidates)
+        with TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            reports = directory / "reports"
+            queue_path = reports / "near_duplicate_review_queue.csv"
+            html_path = reports / "near_duplicate_review.html"
+            report_path = reports / "near_duplicate_review_report.json"
+
+            def reject_queue_publication(*_args: object, **_kwargs: object) -> None:
+                self.assertTrue(html_path.is_file())
+                self.assertTrue(report_path.is_file())
+                raise review.ReviewInputError("simulated queue publication conflict")
+
+            with patch.object(review, "REVIEW_QUEUE_PATH", queue_path), patch.object(
+                review, "REVIEW_HTML_PATH", html_path
+            ), patch.object(review, "REVIEW_REPORT_PATH", report_path), patch.object(
+                review, "create_figures", return_value={}
+            ), patch.object(
+                review,
+                "prepare_review_embedded_assets",
+                return_value={"figures": {}, "images": {}, "metrics": {}},
+            ), patch.object(
+                review, "write_review_queue_new", side_effect=reject_queue_publication
+            ), self.assertRaises(review.ReviewInputError):
+                review.write_outputs(
+                    {},
+                    [review.html_candidate(candidates[0], {})],
+                    metrics,
+                    page_size=25,
+                    data_root=directory / "data" / "raw" / "classification",
+                    embedding_options=review.asset_embedding.EmbeddingOptions(),
+                    overwrite=False,
+                )
+
+            self.assertFalse(queue_path.exists())
+
     @unittest.skipUnless(
         (Path(__file__).resolve().parents[1] / "reports" / "near_duplicates.csv").is_file(),
         "requires local quality-audit report artifacts",

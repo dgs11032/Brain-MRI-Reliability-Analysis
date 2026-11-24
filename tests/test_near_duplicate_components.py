@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import sys
 import unittest
@@ -462,6 +463,242 @@ class NearDuplicateComponentAnalysisTests(unittest.TestCase):
             self.assertEqual(
                 payload["embeddedImages"][image_a]["status"], "unavailable"
             )
+
+    def test_component_html_refresh_preserves_existing_embedded_assets_or_fails(self) -> None:
+        """A failed asset rebuild cannot replace a self-contained component dashboard."""
+        image_a = "Training/Alpha/a.jpg"
+        image_b = "Training/Alpha/b.jpg"
+        _, components = self.analyze(
+            [
+                candidate(
+                    "near_00004",
+                    image_a,
+                    digest("a"),
+                    "Alpha",
+                    "Training",
+                    image_b,
+                    digest("b"),
+                    "Alpha",
+                    "Training",
+                )
+            ]
+        )
+        records = component_analysis.html_components(components, {})
+        metrics = {
+            "component_count": 1,
+            "raw_graph_node_count": 2,
+            "canonical_group_count": 2,
+            "raw_near_candidate_count": 1,
+            "candidate_search_complete": True,
+            "plan_enrichment_status": "unavailable",
+        }
+        embedded_assets = {
+            "figures": {},
+            "images": {
+                image_a: {
+                    "status": "embedded",
+                    "data_uri": "data:image/jpeg;base64,amVwZw==",
+                    "byte_count": 4,
+                    "width": 1,
+                    "height": 1,
+                }
+            },
+            "metrics": {},
+        }
+        with TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            html_path = directory / "near_duplicate_components.html"
+            html_path.write_text(
+                component_analysis.render_html(records, metrics, 20, embedded_assets),
+                encoding="utf-8",
+            )
+            before = html_path.read_bytes()
+
+            with self.assertRaises(component_analysis.ComponentInputError):
+                component_analysis.refresh_component_html(
+                    html_path,
+                    directory / "data" / "raw" / "classification",
+                    component_analysis.asset_embedding.EmbeddingOptions(),
+                )
+
+            self.assertEqual(html_path.read_bytes(), before)
+
+    def test_component_html_refresh_refuses_to_replace_newer_dashboard_content(self) -> None:
+        """A stale component refresh cannot overwrite a newer dashboard publication."""
+        image_a = "Training/Alpha/a.jpg"
+        image_b = "Training/Alpha/b.jpg"
+        _, components = self.analyze(
+            [
+                candidate(
+                    "near_00006",
+                    image_a,
+                    digest("a"),
+                    "Alpha",
+                    "Training",
+                    image_b,
+                    digest("b"),
+                    "Alpha",
+                    "Training",
+                )
+            ]
+        )
+        records = component_analysis.html_components(components, {})
+        metrics = {
+            "component_count": 1,
+            "raw_graph_node_count": 2,
+            "canonical_group_count": 2,
+            "raw_near_candidate_count": 1,
+            "candidate_search_complete": True,
+            "plan_enrichment_status": "unavailable",
+        }
+        with TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            html_path = directory / "near_duplicate_components.html"
+            html_path.write_text(component_analysis.render_html(records, metrics, 20), encoding="utf-8")
+            newer_content = "<html><body>newer component dashboard</body></html>"
+
+            def publish_newer_dashboard(*_args: object, **_kwargs: object) -> None:
+                html_path.write_text(newer_content, encoding="utf-8")
+
+            with patch.object(
+                component_analysis.near_review,
+                "preserve_previously_embedded_assets_or_fail",
+                side_effect=publish_newer_dashboard,
+            ), self.assertRaises(component_analysis.ComponentInputError):
+                component_analysis.refresh_component_html(
+                    html_path,
+                    directory / "data" / "raw" / "classification",
+                    component_analysis.asset_embedding.EmbeddingOptions(),
+                )
+
+            self.assertEqual(html_path.read_text(encoding="utf-8"), newer_content)
+
+    def test_component_dashboard_rejects_invalid_ledger_metadata(self) -> None:
+        """The dashboard rejects an event that lacks the ledger's audit requirements."""
+        image_a = "Training/Alpha/a.jpg"
+        image_b = "Training/Alpha/b.jpg"
+        _, components = self.analyze(
+            [
+                candidate(
+                    "near_00005",
+                    image_a,
+                    digest("a"),
+                    "Alpha",
+                    "Training",
+                    image_b,
+                    digest("b"),
+                    "Alpha",
+                    "Training",
+                )
+            ]
+        )
+        records = component_analysis.html_components(components, {})
+        with TemporaryDirectory() as temporary_directory:
+            ledger_path = Path(temporary_directory) / "data_integrity_review_decisions.csv"
+            with ledger_path.open("w", encoding="utf-8", newline="") as output:
+                writer = csv.DictWriter(
+                    output, fieldnames=component_analysis.INTEGRITY_DECISION_LEDGER_FIELDS
+                )
+                writer.writeheader()
+                writer.writerow(
+                    {
+                        "event_id": "integrity_component_invalid",
+                        "subject_type": "component",
+                        "subject_id": records[0]["component_id"],
+                        "decision": "uncertain",
+                        "reviewer_notes": "",
+                        "reviewer_id": "reviewer-1",
+                        "reviewed_at_utc": "not-a-timestamp",
+                        "evidence_references": "",
+                        "review_status": "not-recorded",
+                    }
+                )
+            ledger_before = ledger_path.read_bytes()
+
+            with self.assertRaises(component_analysis.ComponentInputError):
+                component_analysis.merge_component_decision_ledger(records, ledger_path)
+
+            self.assertEqual(ledger_path.read_bytes(), ledger_before)
+
+    def test_component_dashboard_merges_ledger_decisions_read_only(self) -> None:
+        """The component refresh displays ledger state without replacing its history."""
+        image_a = "Training/Alpha/a.jpg"
+        image_b = "Testing/Beta/b.jpg"
+        _, components = self.analyze(
+            [
+                candidate(
+                    "near_00003",
+                    image_a,
+                    digest("a"),
+                    "Alpha",
+                    "Training",
+                    image_b,
+                    digest("b"),
+                    "Beta",
+                    "Testing",
+                    0,
+                )
+            ]
+        )
+        records = component_analysis.html_components(components, {})
+        metrics = {
+            "component_count": 1,
+            "raw_graph_node_count": 2,
+            "canonical_group_count": 2,
+            "raw_near_candidate_count": 1,
+            "candidate_search_complete": True,
+            "plan_enrichment_status": "unavailable",
+        }
+        with TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            html_path = directory / "near_duplicate_components.html"
+            ledger_path = directory / "data_integrity_review_decisions.csv"
+            with ledger_path.open("w", encoding="utf-8", newline="") as output:
+                writer = csv.DictWriter(
+                    output, fieldnames=component_analysis.INTEGRITY_DECISION_LEDGER_FIELDS
+                )
+                writer.writeheader()
+                writer.writerow(
+                    {
+                        "event_id": "integrity_component_1",
+                        "subject_type": "component",
+                        "subject_id": records[0]["component_id"],
+                        "decision": "uncertain",
+                        "reviewer_notes": "needs another review",
+                        "reviewer_id": "reviewer-1",
+                        "reviewed_at_utc": "2027-01-01T00:00:00Z",
+                        "evidence_references": "component_report#component_1",
+                        "review_status": "recorded",
+                    }
+                )
+            ledger_before = ledger_path.read_bytes()
+            html_path.write_text(component_analysis.render_html(records, metrics, 20), encoding="utf-8")
+
+            component_analysis.refresh_component_html(
+                html_path,
+                directory / "data" / "raw" / "classification",
+                component_analysis.asset_embedding.EmbeddingOptions(),
+                decision_ledger_path=ledger_path,
+            )
+
+            page = html_path.read_text(encoding="utf-8")
+            payload = component_analysis.near_review.read_embedded_dashboard_payload(
+                html_path, "component-data"
+            )
+            self.assertIn("reviewStats", page)
+            self.assertIn("Review progress", page)
+            self.assertIn("Pending P1 reviews", page)
+            self.assertIn("Confirmed same-image variants", page)
+            self.assertIn("Uncertain decisions", page)
+            self.assertIn("Cross-class components / unresolved", page)
+            self.assertIn("Cross-split components / non-distinct risk", page)
+            self.assertEqual(payload["components"][0]["reviewer_decision"], "uncertain")
+            self.assertEqual(payload["components"][0]["review_status"], "reviewed")
+            self.assertEqual(
+                payload["components"][0]["review_events"][0]["evidence_references"],
+                "component_report#component_1",
+            )
+            self.assertEqual(ledger_path.read_bytes(), ledger_before)
 
     def test_html_only_refresh_embeds_local_component_assets(self) -> None:
         """Component refresh embeds local thumbnails and figures without touching sidecars."""

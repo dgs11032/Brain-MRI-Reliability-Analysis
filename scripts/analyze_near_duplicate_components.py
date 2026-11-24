@@ -19,7 +19,7 @@ import os
 import posixpath
 import warnings
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 from urllib.parse import unquote
@@ -47,6 +47,18 @@ PLANNED_CROSS_SPLIT_REVIEW_PATH = REPORTS_DIR / "near_duplicate_planned_cross_sp
 COMPONENTS_CSV_PATH = REPORTS_DIR / "near_duplicate_components.csv"
 COMPONENT_REPORT_PATH = REPORTS_DIR / "near_duplicate_component_report.json"
 COMPONENT_HTML_PATH = REPORTS_DIR / "near_duplicate_components.html"
+INTEGRITY_DECISION_LEDGER_PATH = REPORTS_DIR / "data_integrity_review_decisions.csv"
+INTEGRITY_DECISION_LEDGER_FIELDS = [
+    "event_id",
+    "subject_type",
+    "subject_id",
+    "decision",
+    "reviewer_notes",
+    "reviewer_id",
+    "reviewed_at_utc",
+    "evidence_references",
+    "review_status",
+]
 
 FIGURE_PATHS = {
     "component_size_distribution": FIGURES_DIR
@@ -151,6 +163,15 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         default=PLANNED_CROSS_SPLIT_REVIEW_PATH,
     )
     parser.add_argument("--data-root", type=Path, default=DATA_ROOT)
+    parser.add_argument(
+        "--decision-ledger",
+        type=Path,
+        default=INTEGRITY_DECISION_LEDGER_PATH,
+        help=(
+            "Append-only Data Integrity Review ledger to read only when refreshing HTML. "
+            "Component decision state is merged into the dashboard without changing the ledger."
+        ),
+    )
     parser.add_argument("--page-size", type=int, default=DEFAULT_PAGE_SIZE)
     parser.add_argument("--max-image-pixels", type=int, default=DEFAULT_MAX_IMAGE_PIXELS)
     parser.add_argument(
@@ -1156,6 +1177,10 @@ def analyze_components(graph: JsonDict, plan_enrichment_status: str) -> list[Jso
             "member_image_paths": paths,
             "canonical_group_ids": group_ids,
             "review_status": "pending_human_component_review",
+            "reviewer_decision": "",
+            "reviewer_notes": "",
+            "reviewer_id": "",
+            "reviewed_at_utc": "",
             "members": sorted(member_nodes, key=lambda item: item["path"]),
             "near_edges": near_edges,
             "exact_edges": exact_edges,
@@ -1512,6 +1537,10 @@ def html_components(
                 "member_image_paths",
                 "canonical_group_ids",
                 "review_status",
+                "reviewer_decision",
+                "reviewer_notes",
+                "reviewer_id",
+                "reviewed_at_utc",
             )
         }
         record["members"] = []
@@ -1577,8 +1606,195 @@ def normalize_component_html_records(records: Iterable[JsonDict]) -> list[JsonDi
             )
             output_members.append(output_member)
         output["members"] = output_members
+        output["reviewer_decision"] = near_review.validate_reviewer_decision(
+            output.get("reviewer_decision"), allow_blank=True
+        )
+        output["review_status"] = str(
+            output.get("review_status") or "pending_human_component_review"
+        ).strip() or "pending_human_component_review"
+        output["reviewer_notes"] = str(output.get("reviewer_notes") or "")
+        output["reviewer_id"] = str(output.get("reviewer_id") or "")
+        output["reviewed_at_utc"] = str(output.get("reviewed_at_utc") or "")
         normalized.append(output)
     return normalized
+
+
+def _ledger_text(value: Any, field: str, *, allow_blank: bool = False) -> str:
+    """Validate a ledger text field before it becomes dashboard decision state."""
+    if not isinstance(value, str):
+        raise ComponentInputError(f"{field} must be text in the decision ledger.")
+    text = value.strip()
+    if not text and not allow_blank:
+        raise ComponentInputError(f"{field} must not be blank in the decision ledger.")
+    if "\x00" in text or "\r" in text or "\n" in text:
+        raise ComponentInputError(
+            f"{field} must not contain control line breaks in the decision ledger."
+        )
+    return text
+
+
+def _validate_integrity_ledger_timestamp(value: Any, field: str) -> str:
+    """Require the canonical explicit UTC timestamp used by the integrity ledger."""
+    timestamp = _ledger_text(value, field)
+    if not timestamp.endswith("Z"):
+        raise ComponentInputError(f"{field} must have an explicit UTC Z suffix.")
+    try:
+        parsed = datetime.fromisoformat(timestamp[:-1] + "+00:00")
+    except ValueError as exception:
+        raise ComponentInputError(f"{field} must be ISO-8601 UTC.") from exception
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise ComponentInputError(f"{field} must be UTC.")
+    return timestamp
+
+
+def _validate_integrity_ledger_event(row: dict[str, str], row_number: int) -> JsonDict:
+    """Apply the decision-ledger contract before rendering any event as reviewed."""
+    event_id = _ledger_text(row.get("event_id"), f"Decision ledger row {row_number} event_id")
+    subject_type = _ledger_text(
+        row.get("subject_type"), f"Decision ledger row {row_number} subject_type"
+    )
+    if subject_type not in {"candidate", "component", "exact_group"}:
+        raise ComponentInputError(
+            f"Decision ledger row {row_number} has an unsupported subject_type."
+        )
+    subject_id = _ledger_text(
+        row.get("subject_id"), f"Decision ledger row {row_number} subject_id"
+    )
+    decision = near_review.validate_reviewer_decision(row.get("decision"))
+    review_status = _ledger_text(
+        row.get("review_status"), f"Decision ledger row {row_number} review_status"
+    )
+    if review_status not in {"recorded", "reviewed"}:
+        raise ComponentInputError(
+            f"Decision ledger row {row_number} has an unsupported review_status."
+        )
+    return {
+        "event_id": event_id,
+        "subject_type": subject_type,
+        "subject_id": subject_id,
+        "decision": decision,
+        "reviewer_notes": _ledger_text(
+            row.get("reviewer_notes", ""),
+            f"Decision ledger row {row_number} reviewer_notes",
+            allow_blank=True,
+        ),
+        "reviewer_id": _ledger_text(
+            row.get("reviewer_id", ""),
+            f"Decision ledger row {row_number} reviewer_id",
+            allow_blank=True,
+        ),
+        "reviewed_at_utc": _validate_integrity_ledger_timestamp(
+            row.get("reviewed_at_utc"),
+            f"Decision ledger row {row_number} reviewed_at_utc",
+        ),
+        "evidence_references": _ledger_text(
+            row.get("evidence_references"),
+            f"Decision ledger row {row_number} evidence_references",
+        ),
+        "review_status": review_status,
+    }
+
+
+def merge_component_decision_ledger(
+    records: Iterable[JsonDict], ledger_path: Path
+) -> list[JsonDict]:
+    """Merge component-only ledger decisions without modifying the append-only ledger.
+
+    Every nonblank component decision must target the rendered component set.  When
+    more than one distinct human decision exists for a component, the dashboard
+    shows a conflict state rather than choosing a newer decision automatically.
+    Candidate and exact-group ledger events are deliberately ignored here because
+    they are rendered in their own pair-level or integrity-summary contexts.
+    """
+    record_list = list(records)
+    component_ids = {record.get("component_id") for record in record_list}
+    if not all(isinstance(component_id, str) and component_id for component_id in component_ids):
+        raise ComponentInputError("Component dashboard records are missing valid component IDs.")
+    if not ledger_path.is_file() or ledger_path.is_symlink():
+        raise ComponentInputError(f"Decision ledger is not a regular file: {ledger_path}")
+    with ledger_path.open("r", encoding="utf-8-sig", newline="") as source:
+        reader = csv.DictReader(source)
+        if reader.fieldnames != INTEGRITY_DECISION_LEDGER_FIELDS:
+            raise ComponentInputError(
+                "Decision ledger columns do not match the Data Integrity Review schema."
+            )
+        events_by_component: dict[str, list[JsonDict]] = defaultdict(list)
+        seen_event_ids: set[str] = set()
+        for row_number, row in enumerate(reader, start=2):
+            if None in row:
+                raise ComponentInputError(
+                    f"Decision ledger row {row_number} has more values than its schema permits."
+                )
+            event = _validate_integrity_ledger_event(row, row_number)
+            if event["event_id"] in seen_event_ids:
+                raise ComponentInputError(
+                    f"Decision ledger row {row_number} has a duplicate event_id."
+                )
+            seen_event_ids.add(event["event_id"])
+            if event["subject_type"] != "component":
+                continue
+            component_id = event["subject_id"]
+            if component_id not in component_ids:
+                raise ComponentInputError(
+                    f"Decision ledger row {row_number} references an unknown component_id: {component_id}."
+                )
+            events_by_component[component_id].append(event)
+
+    merged: list[JsonDict] = []
+    for record in record_list:
+        component_id = record["component_id"]
+        events = sorted(
+            events_by_component[component_id],
+            key=lambda event: (event["reviewed_at_utc"], event["event_id"]),
+        )
+        decisions = sorted({event["decision"] for event in events})
+        if not decisions:
+            state = "pending"
+            displayed_decision = ""
+            review_status = "pending_human_component_review"
+        elif len(decisions) == 1:
+            state = decisions[0]
+            displayed_decision = state
+            review_status = "reviewed"
+        else:
+            state = "conflicting_human_decisions"
+            displayed_decision = ""
+            review_status = state
+        output = dict(record)
+        output.update(
+            {
+                "review_status": review_status,
+                "reviewer_decision": displayed_decision,
+                "review_decision_state": state,
+                "reviewer_notes": " | ".join(
+                    event["reviewer_notes"] for event in events if event["reviewer_notes"]
+                ),
+                "reviewer_id": ", ".join(
+                    sorted({event["reviewer_id"] for event in events if event["reviewer_id"]})
+                ),
+                "reviewed_at_utc": max(
+                    (event["reviewed_at_utc"] for event in events), default=""
+                ),
+                "review_events": [
+                    {
+                        key: event[key]
+                        for key in (
+                            "event_id",
+                            "decision",
+                            "reviewer_notes",
+                            "reviewer_id",
+                            "reviewed_at_utc",
+                            "evidence_references",
+                            "review_status",
+                        )
+                    }
+                    for event in events
+                ],
+                "review_state_source": "data_integrity_review_decision_ledger",
+            }
+        )
+        merged.append(output)
+    return merged
 
 
 def render_html(
@@ -1598,6 +1814,7 @@ def render_html(
         "metrics": metrics,
         "pageSize": page_size,
         "priorityLabels": PRIORITY_LABELS,
+        "allowedDecisions": near_review.ALLOWED_REVIEWER_DECISIONS,
         "embeddedFigures": embedded_assets["figures"],
         "embeddedImages": embedded_assets["images"],
         "assetEmbedding": embedded_assets["metrics"],
@@ -1624,7 +1841,7 @@ header { background:#0f172a; color:#fff; padding:26px max(20px,calc((100vw - 160
 <body>
 <header>
 <h1>NeuroScope AI · Near Duplicate Component Review</h1>
-<div class="note">Each connected component is a manual-review candidate group, not proof that every member shares one origin. pHash similarity is not transitive. Exact Duplicate groups remain immutable evidence and are only shown as logical graph links. Open this report as a served file in SageMaker JupyterLab, for example <strong>Open in New Tab</strong>, so its relative MRI URLs resolve from <code>reports/</code>.</div>
+<div class="note">Each connected component is a manual-review candidate group, not proof that every member shares one origin. pHash similarity is not transitive. Exact Duplicate groups remain immutable evidence and are only shown as logical graph links. The review summary distinguishes automatic component evidence from human decisions, including unresolved conflicts. Open this report as a served file in SageMaker JupyterLab, for example <strong>Open in New Tab</strong>, so its relative MRI URLs resolve from <code>reports/</code>.</div>
 </header>
 <main>
 <section class="controls" aria-label="Component filters">
@@ -1688,6 +1905,28 @@ header { background:#0f172a; color:#fff; padding:26px max(20px,calc((100vw - 160
     });
     return rows;
   }
+  const supportedDecision = (component) => {
+    const decision=String(component.reviewer_decision || '').trim();
+    return data.allowedDecisions.includes(decision) ? decision : '';
+  };
+  const reviewStats = (records) => {
+    const stats={total:records.length,reviewed:0,pending:0,pendingP1:0,sameImageVariant:0,likelyRelated:0,distinctImages:0,uncertain:0,decisionConflicts:0,crossClass:0,unresolvedCrossClass:0,crossSplit:0,nonDistinctCrossSplit:0};
+    records.forEach(component => {
+      const decision=supportedDecision(component);
+      const hasHumanDecision=Boolean(decision) || component.review_decision_state==='conflicting_human_decisions';
+      if (hasHumanDecision) stats.reviewed+=1; else stats.pending+=1;
+      if (component.review_priority===1 && !hasHumanDecision) stats.pendingP1+=1;
+      if (component.review_decision_state==='conflicting_human_decisions') stats.decisionConflicts+=1;
+      if (decision==='same_image_variant') stats.sameImageVariant+=1;
+      if (decision==='likely_related') stats.likelyRelated+=1;
+      if (decision==='distinct_images') stats.distinctImages+=1;
+      if (decision==='uncertain') stats.uncertain+=1;
+      if (component.cross_class) { stats.crossClass+=1; if (decision!=='distinct_images') stats.unresolvedCrossClass+=1; }
+      const crossSplitForReview=component.cross_split===true || (component.cross_split===null && component.source_provenance_cross_split===true);
+      if (crossSplitForReview) { stats.crossSplit+=1; if (decision!=='distinct_images') stats.nonDistinctCrossSplit+=1; }
+    });
+    return stats;
+  };
   function detail(label,value) { const dt=document.createElement('dt'); dt.textContent=label; const dd=document.createElement('dd'); dd.textContent=displayValue(value); return [dt,dd]; }
   function makeSvg(name, attributes={}) { const node=document.createElementNS(svgNs,name); Object.entries(attributes).forEach(([key,value]) => node.setAttribute(key,String(value))); return node; }
   function addSvgTitle(node, text) { const title=makeSvg('title'); title.textContent=text; node.append(title); }
@@ -1708,16 +1947,16 @@ header { background:#0f172a; color:#fff; padding:26px max(20px,calc((100vw - 160
   }
   function factPanel(component) {
     const box=document.createElement('section'); box.className='facts'; const list=document.createElement('dl'); const classEvidence=component.has_cross_class_near_edge ? `Yes (${component.cross_class_near_edge_count} direct pHash edge(s))` : component.cross_class ? 'Yes (member labels differ, but no direct cross-class pHash edge)' : 'No'; const splitEvidence=component.cross_split===null ? `Unavailable for proposed split; source provenance spans Training/Testing: ${component.source_provenance_cross_split}` : component.has_cross_split_near_edge ? `Yes (${component.cross_split_near_edge_count} direct pHash edge(s))` : component.cross_split ? 'Yes (member splits differ, but no direct cross-split pHash edge)' : 'No';
-    [['Raw images',component.node_count],['Canonical groups',component.canonical_group_count],['Graph edges',component.edge_count],['Near candidate rows',component.raw_candidate_count],['pHash distance range',`${component.minimum_hamming_distance}–${component.maximum_hamming_distance}`],['Canonical class distribution',JSON.stringify(component.class_distribution)],['Proposed split distribution',component.cross_split===null?'Unavailable':JSON.stringify(component.proposed_split_distribution)],['Cross-class component',classEvidence],['Cross-split component',splitEvidence],['Priority basis',component.cross_split_basis],['Review status',component.review_status]].forEach(([label,value]) => list.append(...detail(label,value))); box.append(list); return box;
+    [['Raw images',component.node_count],['Canonical groups',component.canonical_group_count],['Graph edges',component.edge_count],['Near candidate rows',component.raw_candidate_count],['pHash distance range',`${component.minimum_hamming_distance}–${component.maximum_hamming_distance}`],['Canonical class distribution',JSON.stringify(component.class_distribution)],['Proposed split distribution',component.cross_split===null?'Unavailable':JSON.stringify(component.proposed_split_distribution)],['Cross-class component',classEvidence],['Cross-split component',splitEvidence],['Priority basis',component.cross_split_basis],['Review status',component.review_status],['Reviewer decision',component.review_decision_state || component.reviewer_decision || 'Pending']].forEach(([label,value]) => list.append(...detail(label,value))); box.append(list); return box;
   }
   function componentCard(component) {
     const card=document.createElement('article'); card.className=`card p${component.review_priority}`; const head=document.createElement('div'); head.className='cardHead'; const name=document.createElement('strong'); name.className='componentId'; name.textContent=component.component_id; head.append(name);
-    [[`priority`, `P${component.review_priority} · ${component.review_priority_label}`],[`badge`,`${component.node_count} raw nodes`],[`badge`,`${component.canonical_group_count} canonical groups`],[`badge`,`pHash ${component.minimum_hamming_distance}–${component.maximum_hamming_distance}`],[`badge`,`cross-class ${component.cross_class}`],[`badge`,`cross-split ${displayValue(component.cross_split)}`]].forEach(([kind,text]) => { const badge=document.createElement('span'); badge.className=`badge ${kind}`; badge.textContent=text; head.append(badge); }); card.append(head);
+    const decision=supportedDecision(component); [[`priority`, `P${component.review_priority} · ${component.review_priority_label}`],[`badge`,`${component.node_count} raw nodes`],[`badge`,`${component.canonical_group_count} canonical groups`],[`badge`,`pHash ${component.minimum_hamming_distance}–${component.maximum_hamming_distance}`],[`badge`,`cross-class ${component.cross_class}`],[`badge`,`cross-split ${displayValue(component.cross_split)}`],[`badge`,`review ${component.review_status || 'pending'}`],[`badge`,decision ? `decision ${decision}` : component.review_decision_state==='conflicting_human_decisions' ? 'decision conflict' : 'decision pending']].forEach(([kind,text]) => { const badge=document.createElement('span'); badge.className=`badge ${kind}`; badge.textContent=text; head.append(badge); }); card.append(head);
     const grid=document.createElement('div'); grid.className='componentGrid'; grid.append(factPanel(component),renderNetwork(component)); card.append(grid); const gallery=document.createElement('div'); gallery.className='gallery'; const firstMembers=component.members.slice(0,18); firstMembers.forEach(member => gallery.append(memberPanel(member))); card.append(gallery); if (component.members.length>firstMembers.length) { const more=document.createElement('button'); more.className='galleryMore'; more.textContent=`Show all ${component.members.length} MRI images`; more.addEventListener('click',() => { component.members.slice(firstMembers.length).forEach(member => gallery.append(memberPanel(member))); more.remove(); }); card.append(more); } return card;
   }
   function render() {
     const rows=filtered(); const pageCount=Math.max(1,Math.ceil(rows.length/data.pageSize)); state.page=Math.min(state.page,pageCount-1); const start=state.page*data.pageSize; const visible=rows.slice(start,start+data.pageSize); const cards=$('cards'); cards.replaceChildren(); visible.forEach(component => cards.append(componentCard(component)));
-    const metrics=data.metrics; const summary=$('summary'); summary.replaceChildren(); [['Filtered components',rows.length],['All components',metrics.component_count],['Raw graph nodes',metrics.raw_graph_node_count],['Canonical groups',metrics.canonical_group_count],['Near candidate rows',metrics.raw_near_candidate_count],['Candidate search complete',metrics.candidate_search_complete],['Plan enrichment',metrics.plan_enrichment_status]].forEach(([label,value]) => { const item=document.createElement('span'); item.textContent=`${label}: ${displayValue(value)}`; summary.append(item); });
+    const metrics=data.metrics; const allStats=reviewStats(data.components); const filteredStats=reviewStats(rows); const summary=$('summary'); summary.replaceChildren(); [['Filtered components',rows.length],['All components',metrics.component_count],['Review progress',`${allStats.reviewed} reviewed / ${allStats.pending} pending`],['Pending P1 reviews',allStats.pendingP1],['Confirmed same-image variants',allStats.sameImageVariant],['Confirmed distinct images',allStats.distinctImages],['Likely related',allStats.likelyRelated],['Uncertain decisions',allStats.uncertain],['Conflicting decisions',allStats.decisionConflicts],['Cross-class components / unresolved',`${allStats.crossClass} / ${allStats.unresolvedCrossClass}`],['Cross-split components / non-distinct risk',`${allStats.crossSplit} / ${allStats.nonDistinctCrossSplit}`],['Filtered reviewed / pending',`${filteredStats.reviewed} / ${filteredStats.pending}`],['Raw graph nodes',metrics.raw_graph_node_count],['Canonical groups',metrics.canonical_group_count],['Near candidate rows',metrics.raw_near_candidate_count],['Candidate search complete',metrics.candidate_search_complete],['Plan enrichment',metrics.plan_enrichment_status]].forEach(([label,value]) => { const item=document.createElement('span'); item.textContent=`${label}: ${displayValue(value)}`; summary.append(item); });
     $('page').textContent=`Page ${state.page+1} / ${pageCount} · showing ${visible.length} of ${rows.length}`; $('previous').disabled=$('previousBottom').disabled=state.page===0; $('next').disabled=$('nextBottom').disabled=state.page>=pageCount-1;
   }
   controls.forEach(control => control.addEventListener(control.id==='search'?'input':'change',() => { state.page=0; render(); }));
@@ -1739,9 +1978,13 @@ def refresh_component_html(
     html_path: Path,
     data_root: Path,
     options: asset_embedding.EmbeddingOptions,
+    decision_ledger_path: Path | None = None,
 ) -> JsonDict:
-    """Refresh only a component gallery, embedding trusted local assets into its HTML."""
+    """Refresh HTML and optionally import component ledger decisions read-only."""
+    expected_sha256 = near_review.sha256_file(html_path)
     payload = near_review.read_embedded_dashboard_payload(html_path, "component-data")
+    if near_review.sha256_file(html_path) != expected_sha256:
+        raise ComponentInputError("Dashboard changed while its refresh payload was being read.")
     components = payload.get("components")
     metrics = payload.get("metrics")
     page_size = payload.get("pageSize")
@@ -1755,13 +1998,22 @@ def refresh_component_html(
     ):
         raise ComponentInputError("Existing component dashboard payload has an unsupported schema.")
     components = normalize_component_html_records(components)
+    if decision_ledger_path is not None:
+        components = merge_component_decision_ledger(components, decision_ledger_path)
     before_bytes = html_path.stat().st_size
     embedded_assets = prepare_component_embedded_assets(components, data_root, options)
-    write_text_new(
-        html_path,
-        render_html(components, metrics, page_size, embedded_assets),
-        overwrite=True,
-    )
+    try:
+        near_review.preserve_previously_embedded_assets_or_fail(payload, embedded_assets)
+    except near_review.ReviewInputError as exception:
+        raise ComponentInputError(str(exception)) from exception
+    try:
+        near_review.write_refreshed_html_if_unchanged(
+            html_path,
+            render_html(components, metrics, page_size, embedded_assets),
+            expected_sha256,
+        )
+    except near_review.ReviewInputError as exception:
+        raise ComponentInputError(str(exception)) from exception
     after_bytes = html_path.stat().st_size
     return {
         **embedded_assets["metrics"],
@@ -2557,10 +2809,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.refresh_html_only:
             html_path = resolve_project_path(COMPONENT_HTML_PATH, must_exist=True)
             data_root = resolve_project_path(args.data_root, must_exist=True, directory=True)
+            decision_ledger_path = resolve_project_path(args.decision_ledger, must_exist=False)
+            if decision_ledger_path.exists() and not decision_ledger_path.is_file():
+                raise ComponentInputError(
+                    f"Decision ledger is not a regular file: {decision_ledger_path}"
+                )
             summary = refresh_component_html(
                 html_path,
                 data_root,
                 embedding_options_from_args(args),
+                decision_ledger_path=(
+                    decision_ledger_path if decision_ledger_path.is_file() else None
+                ),
             )
             print(f"Near Duplicate component HTML gallery refreshed: {html_path}")
             print(
