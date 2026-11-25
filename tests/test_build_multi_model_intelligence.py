@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from PIL import Image, ImageOps
 
@@ -97,7 +98,7 @@ class MultiModelFixture:
         paths: dict[str, object] = {
             "approval_dir": self.approval_dir,
             "data_root": self.data_root,
-            "output_dir": self.reports / "classification_comparison",
+            "output_dir": self.reports / intelligence.REFINED_OUTPUT_DIRECTORY_NAME,
             "experiment_dirs": self.experiment_dirs,
         }
         return self.args(), paths
@@ -427,9 +428,20 @@ class MultiModelIntelligenceTests(unittest.TestCase):
             self.assertEqual(len(payload["embeddedImages"]), 411)
             self.assertEqual(payload["assetEmbedding"]["thumbnail_requested_count"], 411)
             page = (output / intelligence.DASHBOARD_FILENAME).read_text(encoding="utf-8")
+            self.assertEqual(output.name, intelligence.REFINED_OUTPUT_DIRECTORY_NAME)
+            self.assertEqual(
+                intelligence.DEFAULT_OUTPUT_DIR,
+                intelligence.REPORTS_DIR / "classification_comparison_refined",
+            )
             self.assertNotIn("innerHTML", page)
             self.assertNotIn("https://", page)
             self.assertIn("Interactive Multi-Model Case Explorer", page)
+            self.assertIn("model-comparison-scroll", page)
+            self.assertIn("grid-template-columns:repeat(5,minmax(238px,1fr))", page)
+            self.assertIn("white-space:nowrap", page)
+            self.assertIn("overflow-x:auto", page)
+            self.assertIn("overall_performance_zoom", page)
+            self.assertIn("non-zero-anchored", page)
             escaped_analysis = dict(analysis)
             malicious_case = dict(analysis["case_rows"][0])
             malicious_case["canonical_source_path"] = "safe</script><script>alert(1)</script>.jpg"
@@ -577,6 +589,29 @@ class MultiModelIntelligenceTests(unittest.TestCase):
         with self.assertRaises(intelligence.MultiModelIntelligenceError):
             intelligence.validate_arguments(invalid_args)
 
+    def test_refined_output_path_protects_existing_phase09b_destination(self) -> None:
+        """The presentation pass accepts only its new create-only destination."""
+        def resolve_path(path: Path, **_: object) -> Path:
+            return Path(path).resolve()
+
+        with patch.object(intelligence.final_dataset, "resolve_reports_artifact_path", side_effect=resolve_path), patch.object(
+            intelligence.final_dataset, "resolve_project_path", side_effect=resolve_path
+        ):
+            old_args = SimpleNamespace(
+                approval_dir=Path("/tmp/approval"),
+                data_root=Path("/tmp/data"),
+                output_dir=intelligence.REPORTS_DIR / "classification_comparison",
+            )
+            with self.assertRaises(intelligence.MultiModelIntelligenceError):
+                intelligence.resolve_main_paths(old_args)
+            refined_args = SimpleNamespace(
+                approval_dir=Path("/tmp/approval"),
+                data_root=Path("/tmp/data"),
+                output_dir=intelligence.DEFAULT_OUTPUT_DIR,
+            )
+            resolved = intelligence.resolve_main_paths(refined_args)
+        self.assertEqual(resolved["output_dir"], intelligence.DEFAULT_OUTPUT_DIR.resolve())
+
     def test_tumor_presence_and_html_escaping_are_explicit(self) -> None:
         """Derived tumor metrics and untrusted artifact text retain correct safety semantics."""
         records = [
@@ -593,6 +628,30 @@ class MultiModelIntelligenceTests(unittest.TestCase):
         raw_payload = json.dumps({"path": "safe</script><script>alert(1)</script>"}).replace("</", "<\\/")
         self.assertNotIn("safe</script>", raw_payload)
         self.assertIn("safe<\\/script>", raw_payload)
+
+    def test_heatmap_annotation_colors_follow_rendered_cell_luminance(self) -> None:
+        """Heatmap numbers use contrast from their actual rendered cell colors."""
+        class DarkCell:
+            @staticmethod
+            def norm(value: float) -> float:
+                return value
+
+            @staticmethod
+            def cmap(value: float) -> tuple[float, float, float, float]:
+                return (0.08, 0.16, 0.20, 1.0)
+
+        class LightCell:
+            @staticmethod
+            def norm(value: float) -> float:
+                return value
+
+            @staticmethod
+            def cmap(value: float) -> tuple[float, float, float, float]:
+                return (0.92, 0.95, 0.90, 1.0)
+
+        self.assertEqual(intelligence._annotation_text_color(DarkCell(), 0.7), "#ffffff")
+        self.assertEqual(intelligence._annotation_text_color(LightCell(), 0.7), "#172033")
+        self.assertIn("overall_performance_zoom", intelligence.FIGURE_REFERENCE_BY_KEY)
 
     def test_thumbnail_deduplication_and_create_only_publication(self) -> None:
         """Repeated source references embed once and existing output bundles are never replaced."""
