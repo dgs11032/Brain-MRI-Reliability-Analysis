@@ -1871,7 +1871,16 @@ def _empty_axis(axis: Any, message: str) -> None:
     axis.set_axis_off()
 
 
-def _bar_metric(records: Sequence[ExperimentArtifact], field: str, title: str, ylabel: str, stem: str, *, lower_is_better: bool = False) -> list[str]:
+def _bar_metric(
+    records: Sequence[ExperimentArtifact],
+    field: str,
+    title: str,
+    ylabel: str,
+    stem: str,
+    figures_dir: Path,
+    *,
+    lower_is_better: bool = False,
+) -> list[str]:
     figure, axis = plt.subplots(figsize=(10.5, 5.8))
     values = [record.metrics.get(field) for record in records]
     valid = [value is not None for value in values]
@@ -2107,16 +2116,16 @@ def _per_image_distribution(records: Sequence[ExperimentArtifact], figures_dir: 
 
 def generate_figures(records: Sequence[ExperimentArtifact], figures_dir: Path) -> list[str]:
     paths: list[str] = []
-    paths.extend(_bar_metric(records, "mean_dice", "Overall Mean Dice Comparison", "Mean per-image Dice", "overall_mean_dice_comparison"))
-    paths.extend(_bar_metric(records, "mean_iou", "Mean IoU Comparison", "Mean per-image IoU", "mean_iou_comparison"))
-    paths.extend(_bar_metric(records, "class_macro_dice", "Macro Dice Comparison", "Macro Dice across tumor classes", "macro_dice_comparison"))
+    paths.extend(_bar_metric(records, "mean_dice", "Overall Mean Dice Comparison", "Mean per-image Dice", "overall_mean_dice_comparison", figures_dir))
+    paths.extend(_bar_metric(records, "mean_iou", "Mean IoU Comparison", "Mean per-image IoU", "mean_iou_comparison", figures_dir))
+    paths.extend(_bar_metric(records, "class_macro_dice", "Macro Dice Comparison", "Macro Dice across tumor classes", "macro_dice_comparison", figures_dir))
     paths.extend(_grouped_class_dice(records, figures_dir))
     paths.extend(_heatmap(records, CLASS_NAMES, "class_label", "mean_dice", "Experiment × Tumor Class Performance Heatmap", "experiment_tumor_class_dice_heatmap", figures_dir))
     paths.extend(_heatmap(records, SIZE_BINS, "size_bin", "mean_dice", "Experiment × Tumor Size Performance Heatmap", "experiment_tumor_size_dice_heatmap", figures_dir))
     paths.extend(_improvement_bar(records, figures_dir))
-    paths.extend(_bar_metric(records, "class_dice_gap", "Class Dice Gap Comparison", "Maximum class Dice − minimum class Dice", "class_dice_gap_comparison", lower_is_better=True))
-    paths.extend(_bar_metric(records, "worst_class_dice", "Worst Class Dice Comparison", "Worst tumor-class mean Dice", "worst_class_dice_comparison"))
-    paths.extend(_bar_metric(records, "empty_prediction_rate", "Empty Prediction Rate Comparison", "Empty prediction rate", "empty_prediction_rate_comparison", lower_is_better=True))
+    paths.extend(_bar_metric(records, "class_dice_gap", "Class Dice Gap Comparison", "Maximum class Dice − minimum class Dice", "class_dice_gap_comparison", figures_dir, lower_is_better=True))
+    paths.extend(_bar_metric(records, "worst_class_dice", "Worst Class Dice Comparison", "Worst tumor-class mean Dice", "worst_class_dice_comparison", figures_dir))
+    paths.extend(_bar_metric(records, "empty_prediction_rate", "Empty Prediction Rate Comparison", "Empty prediction rate", "empty_prediction_rate_comparison", figures_dir, lower_is_better=True))
     paths.extend(_scatter(records, "mean_dice", "class_macro_dice", "Mean Dice vs Macro Dice", "Mean Dice", "Class Macro Dice", "mean_dice_vs_macro_dice_scatter", figures_dir))
     paths.extend(_scatter(records, "mean_dice", "glioma_dice", "Mean Dice vs Glioma Dice", "Mean Dice", "Glioma Dice", "mean_dice_vs_glioma_dice_scatter", figures_dir))
     paths.extend(_pareto(records, figures_dir))
