@@ -33,6 +33,7 @@ matplotlib.use("Agg", force=True)
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from PIL import Image
 from torch import Tensor, nn
 from torch.nn import functional as functional
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
@@ -646,6 +647,43 @@ def run_epoch(
     return output, records
 
 
+def _evaluation_loader(
+    validation_samples: Sequence[segmentation_eda.ActiveSample],
+    inputs: ExperimentInputs,
+    *,
+    image_size: int,
+    batch_size: int,
+    num_workers: int,
+) -> tuple[ExperimentSegmentationDataset, DataLoader[Any]]:
+    dataset = ExperimentSegmentationDataset(
+        validation_samples,
+        inputs.baseline_inputs.pairs_dir,
+        split="Validation",
+        augment=False,
+        seed=SEED + 1,
+        image_size=image_size,
+    )
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        generator=torch.Generator().manual_seed(SEED + 1),
+        num_workers=num_workers,
+        pin_memory=True,
+        persistent_workers=num_workers > 0,
+        worker_init_fn=seed_worker,
+    )
+    return dataset, loader
+
+
+def _resize_logits_to_common(logits: Tensor, common_resolution: int) -> Tensor:
+    target_size = (common_resolution, common_resolution)
+    logits_float = logits.float()
+    if tuple(logits_float.shape[-2:]) == target_size:
+        return logits_float
+    return functional.interpolate(logits_float, size=target_size, mode="bilinear", align_corners=False)
+
+
 def common_resolution_validation(
     model: nn.Module,
     validation_samples: Sequence[segmentation_eda.ActiveSample],
@@ -658,33 +696,98 @@ def common_resolution_validation(
     focal_alpha: float,
     focal_gamma: float,
 ) -> tuple[JsonDict, list[baseline.PredictionRecord], list[JsonDict], list[JsonDict]]:
-    """Evaluate every experiment at common 256 resolution for fair cross-resolution comparison."""
-    dataset = ExperimentSegmentationDataset(validation_samples, inputs.baseline_inputs.pairs_dir, split="Validation", augment=False, seed=SEED + 1, image_size=inputs.common_evaluation_size)
-    loader = DataLoader(
-        dataset,
+    """Run native inference, then score bilinearly resized logits at common resolution."""
+    if device.type != "cuda":
+        raise SegmentationExperimentError("Common-resolution evaluation requires the CUDA mixed-precision execution path.")
+    native_dataset, native_loader = _evaluation_loader(
+        validation_samples,
+        inputs,
+        image_size=inputs.image_size,
         batch_size=batch_size,
-        shuffle=False,
-        generator=torch.Generator().manual_seed(SEED + 1),
         num_workers=num_workers,
-        pin_memory=True,
-        persistent_workers=num_workers > 0,
-        worker_init_fn=seed_worker,
     )
-    metrics, records = run_epoch(
-        model,
-        loader,
-        device,
+    common_target_dataset, common_target_loader = _evaluation_loader(
+        validation_samples,
+        inputs,
         image_size=inputs.common_evaluation_size,
-        loss_name=loss_name,
-        focal_alpha=focal_alpha,
-        focal_gamma=focal_gamma,
-        inputs=inputs,
-        collect_predictions=True,
+        batch_size=batch_size,
+        num_workers=num_workers,
     )
+    expected_ids = tuple(sample.sample_id for sample in validation_samples)
+    if tuple(sample.sample_id for sample in native_dataset.samples) != expected_ids or tuple(sample.sample_id for sample in common_target_dataset.samples) != expected_ids:
+        raise SegmentationExperimentError("Common-resolution evaluation datasets do not preserve the approved Validation sample order.")
+
+    model.eval()
+    bce = nn.BCEWithLogitsLoss()
+    total_loss = 0.0
+    total_samples = 0
+    metric_rows: list[JsonDict] = []
+    records: list[baseline.PredictionRecord] = []
+    native_seen: list[str] = []
+    common_seen: list[str] = []
+    inference_seconds = 0.0
+    with torch.no_grad():
+        for native_batch, common_target_batch in zip(native_loader, common_target_loader):
+            native_images, native_masks, native_ids, native_labels, native_fractions = native_batch
+            _, common_masks, common_ids, common_labels, _ = common_target_batch
+            native_id_tuple = tuple(str(value) for value in native_ids)
+            common_id_tuple = tuple(str(value) for value in common_ids)
+            if native_id_tuple != common_id_tuple:
+                raise SegmentationExperimentError("Native and common-resolution evaluation batches have different sample IDs or order.")
+            if tuple(str(value) for value in native_labels) != tuple(str(value) for value in common_labels):
+                raise SegmentationExperimentError("Native and common-resolution evaluation batches have different class-label order.")
+            native_seen.extend(native_id_tuple)
+            common_seen.extend(common_id_tuple)
+
+            native_images = native_images.to(device, non_blocking=True)
+            native_masks = native_masks.to(device, non_blocking=True)
+            common_masks = common_masks.to(device, non_blocking=True)
+            validate_batch(native_images, native_masks, inputs.image_size)
+            if common_masks.ndim != 4 or common_masks.shape[1] != 1 or tuple(common_masks.shape[2:]) != (inputs.common_evaluation_size, inputs.common_evaluation_size):
+                raise SegmentationExperimentError("Common-resolution target masks have an invalid geometry.")
+            require_finite(common_masks, "common-resolution target mask batch")
+            if torch.any((common_masks != 0) & (common_masks != 1)).item():
+                raise SegmentationExperimentError("Common-resolution target masks are not binary.")
+
+            torch.cuda.synchronize(device)
+            started = time.perf_counter()
+            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=True):
+                logits = model(native_images)
+            torch.cuda.synchronize(device)
+            inference_seconds += time.perf_counter() - started
+            if tuple(logits.shape) != tuple(native_masks.shape):
+                raise SegmentationExperimentError("Native model output does not match native mask geometry.")
+            require_finite(logits.float(), "native experiment logits")
+            common_logits = _resize_logits_to_common(logits, inputs.common_evaluation_size)
+            if tuple(common_logits.shape) != tuple(common_masks.shape):
+                raise SegmentationExperimentError("Common-resolution logits do not match common target geometry.")
+            require_finite(common_logits, "common-resolution logits")
+            loss = loss_value(common_logits, common_masks, loss_name=loss_name, focal_alpha=focal_alpha, focal_gamma=focal_gamma, bce=bce)
+            batch_size_actual = int(native_images.shape[0])
+            total_loss += float(loss.detach().item()) * batch_size_actual
+            total_samples += batch_size_actual
+            probabilities = torch.sigmoid(common_logits.detach().float())
+            require_finite(probabilities, "common-resolution probabilities")
+            try:
+                metric_rows.extend(baseline.per_image_metrics(probabilities, common_masks.detach()))
+                records.extend(prediction_metric_records(probabilities, common_masks.detach(), native_ids, native_labels, native_fractions, inputs))
+            except baseline.SegmentationTrainingError as exception:
+                raise SegmentationExperimentError(str(exception)) from exception
+
+    if len(native_dataset) != len(common_target_dataset) or total_samples != len(validation_samples) or tuple(native_seen) != expected_ids or tuple(common_seen) != expected_ids:
+        raise SegmentationExperimentError("Common-resolution evaluation did not cover the approved Validation sample IDs in order.")
+    if not metric_rows or len(metric_rows) != len(validation_samples) or len(records) != len(validation_samples):
+        raise SegmentationExperimentError("Common-resolution evaluation produced an unexpected Validation sample count.")
+    try:
+        summary = baseline.summarize_metrics(metric_rows)
+    except baseline.SegmentationTrainingError as exception:
+        raise SegmentationExperimentError(str(exception)) from exception
+    summary["loss"] = total_loss / total_samples
+    summary["validation_inference_seconds"] = inference_seconds
     class_rows, advanced = summarize_class_metrics(records)
-    metrics.update(advanced)
+    summary.update(advanced)
     size_rows = baseline.grouped_metrics(records, "size_bin", SIZE_BINS)
-    return metrics, records, class_rows, size_rows
+    return summary, records, class_rows, size_rows
 
 
 def checkpoint_payload(
