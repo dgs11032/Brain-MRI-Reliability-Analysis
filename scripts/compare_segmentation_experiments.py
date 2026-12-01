@@ -2095,7 +2095,7 @@ def _resolution_figure(record: ExperimentArtifact, figures_dir: Path) -> list[st
 def _per_image_distribution(records: Sequence[ExperimentArtifact], figures_dir: Path) -> list[str]:
     figure, axes = plt.subplots(1, 2, figsize=(14, 6.2), gridspec_kw={"width_ratios": [1.3, 1]})
     dice_values = [[float(row["dice"]) for row in record.predictions] for record in records]
-    axes[0].boxplot(dice_values, labels=[record.identifier for record in records], showmeans=True, patch_artist=True, boxprops={"facecolor": "#dbeafe"})
+    axes[0].boxplot(dice_values, tick_labels=[record.identifier for record in records], showmeans=True, patch_artist=True, boxprops={"facecolor": "#dbeafe"})
     axes[0].set_ylim(0, 1)
     axes[0].set_ylabel("Per-image Dice")
     axes[0].set_title("Shared Validation Sample Dice Distributions")
@@ -2105,7 +2105,7 @@ def _per_image_distribution(records: Sequence[ExperimentArtifact], figures_dir: 
     delta_values = []
     for record in records:
         delta_values.append([float(row["dice"]) - float(baseline_by_id[row["sample_id"]]["dice"]) for row in record.predictions])
-    axes[1].boxplot(delta_values, labels=[record.identifier for record in records], showmeans=True, patch_artist=True, boxprops={"facecolor": "#dcfce7"})
+    axes[1].boxplot(delta_values, tick_labels=[record.identifier for record in records], showmeans=True, patch_artist=True, boxprops={"facecolor": "#dcfce7"})
     axes[1].axhline(0, color="#334155", linewidth=0.9)
     axes[1].set_ylabel("Per-image Dice change vs S00")
     axes[1].set_title("Paired Dice Change Distribution")
