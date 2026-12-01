@@ -10,6 +10,7 @@ paths are never resolved, opened, decoded, or visualized.
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import hashlib
 import html
@@ -846,12 +847,67 @@ def build_gallery_rows(
     return paths, rows
 
 
-def render_html(summary: Mapping[str, Any], figures: Sequence[str], table_links: Sequence[str]) -> str:
-    figure_items = "".join(
-        f"<figure><a href=\"{html.escape(path, quote=True)}\" target=\"_blank\" rel=\"noopener\"><img src=\"{html.escape(path, quote=True)}\" alt=\"Segmentation EDA figure\"></a><figcaption>{html.escape(Path(path).stem.replace('_', ' ').title())}</figcaption></figure>"
-        for path in figures
-        if path.endswith(".png")
-    )
+def data_uri_png(bundle_root: Path, reference: str) -> str:
+    """Encode one generated PNG below the staged report bundle as a Data URI.
+
+    The report is rendered before the create-only bundle is published, so the
+    staging root is the trusted root for figure resolution. Validation is
+    intentionally strict: a missing, unsafe, malformed, non-PNG, or oversized
+    figure must fail report generation instead of leaving a relative image path
+    that would break when the HTML file is opened by itself.
+    """
+    if not isinstance(reference, str):
+        raise SegmentationEdaError("EDA figure reference must be a string.")
+    relative = PurePosixPath(reference)
+    if (
+        not relative.parts
+        or relative.is_absolute()
+        or any(part in {"", ".", ".."} for part in relative.parts)
+        or relative.parts[0] != "figures"
+        or Path(relative.parts[-1]).suffix.casefold() != ".png"
+    ):
+        raise SegmentationEdaError(f"EDA figure reference is not a safe PNG path: {reference}")
+
+    root = bundle_root.resolve()
+    candidate = bundle_root.joinpath(*relative.parts)
+    if candidate.is_symlink() or not candidate.is_file():
+        raise SegmentationEdaError(f"EDA figure is missing or unsafe: {candidate}")
+    try:
+        candidate.resolve().relative_to(root)
+    except ValueError as exception:
+        raise SegmentationEdaError(f"EDA figure escapes the staged bundle: {candidate}") from exception
+
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(candidate) as opened:
+                if opened.format != "PNG" or opened.width * opened.height > MAX_IMAGE_PIXELS:
+                    raise SegmentationEdaError(f"EDA figure is not a bounded PNG: {candidate}")
+                opened.verify()
+        content = candidate.read_bytes()
+    except (UnidentifiedImageError, OSError, ValueError, Warning, Image.DecompressionBombError) as exception:
+        raise SegmentationEdaError(f"Could not safely decode EDA figure: {candidate}") from exception
+    return "data:image/png;base64," + base64.b64encode(content).decode("ascii")
+
+
+def render_html(
+    summary: Mapping[str, Any],
+    figures: Sequence[str],
+    table_links: Sequence[str],
+    bundle_root: Path,
+) -> str:
+    figure_items: list[str] = []
+    for path in figures:
+        if Path(path).suffix.casefold() != ".png":
+            continue
+        data_uri = html.escape(data_uri_png(bundle_root, path), quote=True)
+        figure_items.append(
+            f"<figure><a href=\"{data_uri}\" target=\"_blank\" rel=\"noopener\">"
+            f"<img src=\"{data_uri}\" alt=\"Segmentation EDA figure\"></a>"
+            f"<figcaption>{html.escape(Path(path).stem.replace('_', ' ').title())}</figcaption></figure>"
+        )
+    figure_markup = "".join(figure_items)
     table_items = "".join(
         f"<li><a href=\"{html.escape(path, quote=True)}\">{html.escape(Path(path).name)}</a></li>"
         for path in table_links
@@ -870,7 +926,7 @@ main {{ max-width:1500px; margin:0 auto; padding:26px; }} .notice,.panel {{ back
 <header><h1>NeuroScope-AI · Phase 11.4 Segmentation EDA</h1><p>Approved-manifest segmentation EDA. Image, mask, tumor area, shape, centroid, spatial distribution, and gallery analysis use Train rows only. Validation and Test are represented only in manifest-level split and class counts.</p></header>
 <main><section class=\"notice\"><strong>Interpretation boundary.</strong> Tumor spatial heatmaps use normalized image coordinates and are not anatomical registration, physical-size estimates, segmentation performance measures, or clinical conclusions.</section>
 <section class=\"metrics\"><article class=\"metric\"><strong>{summary['train_sample_count']}</strong><span>Train samples analyzed from image/mask pairs</span></article><article class=\"metric\"><strong>{summary['validation_sample_count']}</strong><span>Validation rows used only for manifest composition</span></article><article class=\"metric\"><strong>{summary['test_sample_count']}</strong><span>Test rows used only for manifest composition</span></article><article class=\"metric\"><strong>{summary['excluded_sample_count']}</strong><span>Excluded rows outside EDA scope</span></article></section>
-<section class=\"panel\"><h2>Figures</h2><div class=\"gallery\">{figure_items}</div></section>
+<section class=\"panel\"><h2>Figures</h2><div class=\"gallery\">{figure_markup}</div></section>
 <section class=\"panel\"><h2>Reusable tables</h2><ul>{table_items}</ul></section>
 <section class=\"panel\"><h2>EDA Summary</h2><pre>{html.escape(summary_json)}</pre></section>
 </main></body></html>"""
@@ -1073,7 +1129,7 @@ def build_eda(args: argparse.Namespace) -> Path:
         }
         write_json_atomic(tables_dir / "segmentation_eda_statistics.json", {"tables": tables, "spatial_heatmap_metadata": heatmap_rows, "size_bin_definition": aggregate_summary["train_size_bin_definition"]})
         write_json_atomic(staging / SUMMARY_FILENAME, summary)
-        write_text_atomic(staging / REPORT_FILENAME, render_html(summary, figure_paths, summary["outputs"]["tables"]))
+        write_text_atomic(staging / REPORT_FILENAME, render_html(summary, figure_paths, summary["outputs"]["tables"], staging))
         expected = {"figures", "tables", SUMMARY_FILENAME, REPORT_FILENAME}
         actual = {item.name for item in staging.iterdir()}
         if actual != expected:
