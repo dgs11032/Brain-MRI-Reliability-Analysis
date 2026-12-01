@@ -655,6 +655,10 @@ def _read_config_and_summary(directory: Path, label: str) -> tuple[JsonDict, Jso
     config = read_json(config_path, f"{label} training_config.json")
     summary = read_json(summary_path, f"{label} training_summary.json")
     source_files = [str(config_path), str(summary_path)]
+    exclusion_reason = _candidate_exclusion_reason(directory, config, summary)
+    if exclusion_reason is not None:
+        _log_excluded_candidate(directory, exclusion_reason)
+        raise ComparisonError(f"{label} is excluded from formal experiment comparison: {exclusion_reason}.")
     _validate_train_validation_only(config, summary, label)
     return config, summary, source_files
 
@@ -876,10 +880,44 @@ def _compare_prediction_rows(first: Sequence[Mapping[str, Any]], second: Sequenc
 # ---------------------------------------------------------------------------
 
 
+def _artifact_directory_name_exclusion_reason(directory: Path) -> str | None:
+    name = directory.name.casefold()
+    if "smoke" in name:
+        return "directory name contains 'smoke'"
+    if "_common_resolution_recheck" in name or ("common_resolution" in name and "recheck" in name):
+        return "common-resolution re-evaluation-only artifact"
+    if (directory / "corrected_common_resolution_validation_metrics.json").is_file() and (directory / "resolution_evaluation_comparison.csv").is_file():
+        return "contains common-resolution re-evaluation artifacts"
+    return None
+
+
+def _candidate_metadata_exclusion_reason(config: Mapping[str, Any], summary: Mapping[str, Any]) -> str | None:
+    if summary.get("report_version") == "segmentation-common-resolution-reevaluation-v1":
+        return "common-resolution re-evaluation report_version"
+    training = config.get("training")
+    if not isinstance(training, Mapping) or training.get("smoke_test") is not False:
+        return "training_config.training.smoke_test is not explicitly false"
+    if summary.get("smoke_test") is not False:
+        return "training_summary.smoke_test is not explicitly false"
+    return None
+
+
+def _candidate_exclusion_reason(directory: Path, config: Mapping[str, Any], summary: Mapping[str, Any]) -> str | None:
+    return _artifact_directory_name_exclusion_reason(directory) or _candidate_metadata_exclusion_reason(config, summary)
+
+
+def _log_excluded_candidate(directory: Path, reason: str) -> None:
+    LOGGER.info("Excluding segmentation experiment candidate %s: %s", directory, reason)
+
+
 def _direct_children_with_configs(training_dir: Path) -> list[Path]:
     result: list[Path] = []
     for child in sorted(training_dir.iterdir(), key=lambda path: path.name):
         if child.is_symlink() or not child.is_dir():
+            continue
+        name_reason = _artifact_directory_name_exclusion_reason(child)
+        if name_reason is not None:
+            _log_excluded_candidate(child, name_reason)
             continue
         if (child / "training_config.json").is_file() and (child / "training_summary.json").is_file():
             result.append(child)
@@ -897,6 +935,15 @@ def _explicit_experiment_dir(value: Path | None, identifier: str, training_dir: 
         return None
     directory = resolve_path(value, f"{identifier} experiment directory", must_exist=True, root=training_dir)
     require_directory(directory, f"{identifier} experiment directory")
+    name_reason = _artifact_directory_name_exclusion_reason(directory)
+    if name_reason is not None:
+        _log_excluded_candidate(directory, name_reason)
+        raise ComparisonError(f"{identifier} explicit directory is excluded: {name_reason}.")
+    config, summary = _load_candidate_identity(directory)
+    metadata_reason = _candidate_metadata_exclusion_reason(config, summary)
+    if metadata_reason is not None:
+        _log_excluded_candidate(directory, metadata_reason)
+        raise ComparisonError(f"{identifier} explicit directory is excluded: {metadata_reason}.")
     return directory
 
 
@@ -913,7 +960,15 @@ def discover_experiment_directories(args: argparse.Namespace, training_dir: Path
     candidates = _direct_children_with_configs(training_dir)
     identities: list[tuple[Path, JsonDict, JsonDict]] = []
     for directory in candidates:
+        name_reason = _artifact_directory_name_exclusion_reason(directory)
+        if name_reason is not None:
+            _log_excluded_candidate(directory, name_reason)
+            continue
         config, summary = _load_candidate_identity(directory)
+        metadata_reason = _candidate_metadata_exclusion_reason(config, summary)
+        if metadata_reason is not None:
+            _log_excluded_candidate(directory, metadata_reason)
+            continue
         identities.append((directory, config, summary))
 
     explicit = {
@@ -929,7 +984,7 @@ def discover_experiment_directories(args: argparse.Namespace, training_dir: Path
         directory
         for directory, _, summary in identities
         if summary.get("report_version") == "segmentation-unet-baseline-v1"
-        and not bool(summary.get("smoke_test", False))
+        and summary.get("smoke_test") is False
     ]
     found["S00"] = explicit["S00"] or _find_unique(baseline_matches, "S00 baseline")
 
@@ -976,18 +1031,26 @@ def discover_experiment_directories(args: argparse.Namespace, training_dir: Path
 def _find_special_directory(value: Path | None, default: Path, training_dir: Path, label: str, token: str) -> Path:
     if value is not None:
         directory = resolve_path(value, label, must_exist=True, root=training_dir)
-        return require_directory(directory, label)
+        require_directory(directory, label)
+        if "smoke" in directory.name.casefold():
+            _log_excluded_candidate(directory, "directory name contains 'smoke'; re-evaluation source is not a formal run")
+            raise ComparisonError(f"{label} is excluded: smoke-test re-evaluation artifact.")
+        return directory
     if default.is_dir() and not default.is_symlink():
-        return default.resolve()
-    matches = [
-        child
-        for child in sorted(training_dir.iterdir(), key=lambda path: path.name)
-        if child.is_dir()
-        and not child.is_symlink()
-        and token.casefold() in child.name.casefold()
-        and "recheck" in child.name.casefold()
-        and (child / "corrected_common_resolution_validation_metrics.json").is_file()
-    ]
+        if "smoke" not in default.name.casefold():
+            return default.resolve()
+        _log_excluded_candidate(default, "directory name contains 'smoke'; re-evaluation source is not a formal run")
+    matches: list[Path] = []
+    for child in sorted(training_dir.iterdir(), key=lambda path: path.name):
+        if not child.is_dir() or child.is_symlink():
+            continue
+        if token.casefold() not in child.name.casefold() or "recheck" not in child.name.casefold():
+            continue
+        if "smoke" in child.name.casefold():
+            _log_excluded_candidate(child, "directory name contains 'smoke'; re-evaluation source is not a formal run")
+            continue
+        if (child / "corrected_common_resolution_validation_metrics.json").is_file():
+            matches.append(child)
     return _find_unique(matches, label)
 
 
@@ -1199,15 +1262,16 @@ def _load_experiment_record(
     display_name = DISPLAY_NAMES[identifier]
     config, summary, source_files = _read_config_and_summary(directory, display_name)
     context = _config_context(config, identifier)
-    if identifier == "S03" and context["input_resolution"] != COMMON_RESOLUTION:
-        raise ComparisonError("S03 must use a 256x256 native training input for equivalence validation.")
-    if identifier == "S05" and context["input_resolution"] != 512:
-        raise ComparisonError("S05 must use a 512x512 native training input for resolution analysis.")
-    if identifier == "S06" and context["input_resolution"] != COMMON_RESOLUTION:
-        raise ComparisonError("S06 must use a 256x256 native training input.")
+    if identifier == "S00":
         if summary.get("report_version") != "segmentation-unet-baseline-v1":
             raise ComparisonError("S00 does not have the Phase 11.5 baseline report version.")
     else:
+        if identifier == "S03" and context["input_resolution"] != COMMON_RESOLUTION:
+            raise ComparisonError("S03 must use a 256x256 native training input for equivalence validation.")
+        if identifier == "S05" and context["input_resolution"] != 512:
+            raise ComparisonError("S05 must use a 512x512 native training input for resolution analysis.")
+        if identifier == "S06" and context["input_resolution"] != COMMON_RESOLUTION:
+            raise ComparisonError("S06 must use a 256x256 native training input.")
         experiment_config = _mapping(config.get("experiment"), f"{identifier}.experiment")
         if str(experiment_config.get("id")) != ("custom" if identifier == "S06" else identifier):
             raise ComparisonError(f"{identifier} training_config experiment ID is inconsistent.")
