@@ -48,6 +48,7 @@ DEFAULT_DIAGNOSTIC_DIR = diagnostic.DEFAULT_FULL_OUTPUT_DIR
 DEFAULT_OUTPUT_DIR = EXPLAINABILITY_DIR / "phase10b2_precision_gradcam_pilot_v1"
 
 PHASE_VERSION = "neuroscope-phase10b2-precision-aware-gradcam-pilot-v1"
+FIGURE_NAMING_VERSION = "pilot_case_id_target_v2"
 SCHEMA_VERSION = "1.0"
 INCOMPLETE_MARKER = ".incomplete_phase10b2_precision_gradcam_bundle"
 EXPECTED_VALIDATION_COUNT = 411
@@ -1945,6 +1946,7 @@ def create_case_figures(
     """Render preliminary same-target AMP/FP32 case panels, not a final dashboard."""
     plt = _import_pyplot()
     figures: list[str] = []
+    emitted_comparison_paths: set[str] = set()
     by_key = {(item.pilot_case["pilot_case_id"], item.contract.identifier, item.target_class_index): item for item in pending}
     execution_by_case_contract = {
         (str(row["pilot_case_id"]), str(row["contract_id"])): row for row in execution_rows
@@ -2020,10 +2022,17 @@ def create_case_figures(
                 f"{items[0].pilot_case['experiment_id']} · {items[0].pilot_case['canonical_source_path']} · same explicit target comparison",
                 fontsize=11,
             )
-            relative = Path("figures") / f"{items[0].pilot_case['case_id']}__target_{target}_precision_comparison.png"
+            relative = Path("figures") / f"{pilot_case_id}__target_{target}_precision_comparison.png"
+            relative_text = relative.as_posix()
+            if relative_text in emitted_comparison_paths or (staging / relative).exists():
+                plt.close(figure)
+                raise PrecisionAwareGradCamError(
+                    f"Duplicate B.2 comparison figure path is forbidden: {relative_text}"
+                )
             _save_figure(figure, staging / relative)
             plt.close(figure)
-            figures.append(relative.as_posix())
+            emitted_comparison_paths.add(relative_text)
+            figures.append(relative_text)
     return figures
 
 
@@ -2108,6 +2117,7 @@ def _manifest(execution: B2Execution, *, status: str, figures: Sequence[str] = (
             "low_margin_thresholds": dict(execution.selection.low_margin_thresholds),
         },
         "figures": list(figures),
+        "figure_naming_version": FIGURE_NAMING_VERSION,
         "safety": {
             "test_prediction_artifacts_loaded": False,
             "test_images_resolved_decoded_or_inferred": False,
@@ -2127,8 +2137,11 @@ def _manifest(execution: B2Execution, *, status: str, figures: Sequence[str] = (
 
 
 def _verify_one_b2_physical(root: Path, row: Mapping[str, Any]) -> None:
-    if row["artifact_status"] == "failed":
-        raise PrecisionAwareGradCamError("Completed B.2 bundle contains a failed physical CAM.")
+    """Verify B.2 CAM semantic identity, numeric bounds, and artifact hashes."""
+    if row["artifact_status"] not in {"valid", "degenerate"}:
+        raise PrecisionAwareGradCamError("Completed B.2 bundle contains a failed or unknown physical CAM status.")
+    native: np.ndarray | None = None
+    normalized: np.ndarray | None = None
     for field, expected_key, npz_key, shape in (
         ("native_cam_path", "native_cam_sha256", "native_cam", (int(row["native_height"]), int(row["native_width"]))),
         ("normalized_cam_path", "normalized_cam_sha256", "normalized_cam_224", (224, 224)),
@@ -2137,8 +2150,21 @@ def _verify_one_b2_physical(root: Path, row: Mapping[str, Any]) -> None:
         actual = phase10.sha256_file(phase10.require_regular_file(target, field))
         if actual != str(row[expected_key]):
             raise PrecisionAwareGradCamError(f"B.2 physical CAM hash mismatch for {row['physical_id']} {field}.")
-        phase10.load_npz_array(target, npz_key, shape)
-    for field, expected_key in (("heatmap_path", "heatmap_sha256"), ("overlay_path", "overlay_sha256")):
+        array = phase10.load_npz_array(target, npz_key, shape)
+        if field == "native_cam_path":
+            native = array
+        else:
+            normalized = array
+    assert native is not None and normalized is not None
+    if np.any(native < -phase10.CAM_EPSILON):
+        raise PrecisionAwareGradCamError("B.2 native post-ReLU CAM contains negative values.")
+    if np.any(normalized < -phase10.CAM_EPSILON) or np.any(normalized > 1.0 + phase10.CAM_EPSILON):
+        raise PrecisionAwareGradCamError("B.2 normalized CAM is outside its declared [0, 1] display range.")
+    artifact_fields = (
+        ("heatmap_path", "heatmap_sha256", "heatmap"),
+        ("overlay_path", "overlay_sha256", "overlay"),
+    )
+    for field, expected_key, _ in artifact_fields:
         target = root / _safe_relative(str(row[field]))
         actual = phase10.sha256_file(phase10.require_regular_file(target, field))
         if actual != str(row[expected_key]):
@@ -2146,9 +2172,37 @@ def _verify_one_b2_physical(root: Path, row: Mapping[str, Any]) -> None:
     metadata = _json_object(root / _safe_relative(str(row["metadata_path"])), "B.2 physical metadata")
     if metadata.get("physical_id") != row["physical_id"]:
         raise PrecisionAwareGradCamError("B.2 physical metadata identity mismatch.")
+    pilot_case = _require_mapping(metadata.get("pilot_case"), "B.2 physical metadata pilot_case")
+    contract = _require_mapping(metadata.get("execution_contract"), "B.2 physical metadata execution_contract")
+    target_info = _require_mapping(metadata.get("target"), "B.2 physical metadata target")
+    if (
+        pilot_case.get("pilot_case_id") != row["pilot_case_id"]
+        or pilot_case.get("case_id") != row["case_id"]
+        or pilot_case.get("experiment_id") != row["experiment_id"]
+        or pilot_case.get("canonical_source_path") != row["canonical_source_path"]
+        or contract.get("identifier") != row["execution_contract_id"]
+        or int(target_info.get("class_index", -1)) != int(row["target_class_index"])
+        or target_info.get("class_name") != row["target_class_name"]
+    ):
+        raise PrecisionAwareGradCamError("B.2 physical metadata semantic fields differ from physical manifest.")
+    artifacts = _require_mapping(metadata.get("artifacts"), "B.2 physical metadata artifacts")
+    expected_artifacts = {
+        "native_cam": ("native_cam_path", "native_cam_sha256"),
+        "normalized_cam": ("normalized_cam_path", "normalized_cam_sha256"),
+        "heatmap": ("heatmap_path", "heatmap_sha256"),
+        "overlay": ("overlay_path", "overlay_sha256"),
+    }
+    for artifact_name, (path_field, hash_field) in expected_artifacts.items():
+        artifact = _require_mapping(artifacts.get(artifact_name), f"B.2 metadata artifact {artifact_name}")
+        if artifact.get("path") != row[path_field] or artifact.get("sha256") != row[hash_field]:
+            raise PrecisionAwareGradCamError("B.2 metadata artifact reference differs from physical manifest.")
 
 
-def verify_b2_bundle(output_dir: Path) -> dict[str, Any]:
+def verify_b2_bundle(
+    output_dir: Path,
+    *,
+    require_figure_integrity: bool = True,
+) -> dict[str, Any]:
     """Verify only a completed B.2 bundle without reading models or source images."""
     root = Path(output_dir)
     if root.is_symlink() or not root.is_dir():
@@ -2205,22 +2259,56 @@ def verify_b2_bundle(output_dir: Path) -> dict[str, Any]:
     physical_rows = _read_exact_csv(root / "physical_cam_manifest.csv", PHYSICAL_FIELDS, "physical_cam_manifest.csv")
     if len({row["physical_id"] for row in physical_rows}) != len(physical_rows):
         raise PrecisionAwareGradCamError("B.2 physical manifest repeats a physical identifier.")
+    physical_semantic_keys = {
+        (row["pilot_case_id"], row["execution_contract_id"], row["target_class_index"])
+        for row in physical_rows
+    }
+    if len(physical_semantic_keys) != len(physical_rows):
+        raise PrecisionAwareGradCamError("B.2 physical manifest repeats a pilot-case/contract/target semantic key.")
     physical_by_id = {row["physical_id"]: row for row in physical_rows}
     for row in role_rows:
-        if row["physical_id"] and row["physical_id"] not in physical_by_id:
-            raise PrecisionAwareGradCamError("B.2 role references a missing physical CAM.")
-        for field in ("left_physical_id", "right_physical_id"):
-            if row[field] and row[field] not in physical_by_id:
-                raise PrecisionAwareGradCamError("B.2 same-target role references a missing physical CAM.")
+        if row["physical_id"]:
+            physical = physical_by_id.get(row["physical_id"])
+            if physical is None:
+                raise PrecisionAwareGradCamError("B.2 role references a missing physical CAM.")
+            if (
+                physical["pilot_case_id"] != row["pilot_case_id"]
+                or physical["target_class_index"] != row["target_class_index"]
+                or physical["execution_contract_id"] != row["execution_contract_id"]
+            ):
+                raise PrecisionAwareGradCamError("B.2 role physical CAM does not match its case, target, or contract semantics.")
+        for field, expected_contract in (("left_physical_id", "single_amp_batch1"), ("right_physical_id", "single_fp32_batch1")):
+            if row[field]:
+                physical = physical_by_id.get(row[field])
+                if physical is None:
+                    raise PrecisionAwareGradCamError("B.2 same-target role references a missing physical CAM.")
+                if (
+                    physical["pilot_case_id"] != row["pilot_case_id"]
+                    or physical["target_class_index"] != row["target_class_index"]
+                    or physical["execution_contract_id"] != expected_contract
+                ):
+                    raise PrecisionAwareGradCamError("B.2 same-target role physical CAM semantics are inconsistent.")
     for row in physical_rows:
         _verify_one_b2_physical(root, row)
     _read_exact_csv(root / "prediction_agreement.csv", PREDICTION_AGREEMENT_FIELDS, "prediction_agreement.csv")
-    _read_exact_csv(root / "spatial_comparison.csv", SPATIAL_FIELDS, "spatial_comparison.csv")
+    spatial_rows = _read_exact_csv(root / "spatial_comparison.csv", SPATIAL_FIELDS, "spatial_comparison.csv")
     _read_exact_csv(root / "numerical_diagnostics.csv", NUMERICAL_FIELDS, "numerical_diagnostics.csv")
     provenance_dir = root / "checkpoint_provenance"
     expected_provenance = {f"{identifier}.json" for identifier in {row["experiment_id"] for row in selection}}
     if provenance_dir.is_symlink() or not provenance_dir.is_dir() or {path.name for path in provenance_dir.iterdir()} != expected_provenance:
         raise PrecisionAwareGradCamError("B.2 checkpoint provenance does not match pilot experiment coverage.")
+    figure_audit = _b2_figure_audit(root, manifest, summary, selection, spatial_rows)
+    if summary.get("figure_naming_version", manifest.get("figure_naming_version")) != manifest.get("figure_naming_version"):
+        figure_audit = {**figure_audit, "summary_figure_naming_version_matches": False}
+    else:
+        figure_audit = {**figure_audit, "summary_figure_naming_version_matches": True}
+    figure_errors = _figure_audit_errors(figure_audit)
+    if figure_audit["summary_figure_naming_version_matches"] is not True:
+        figure_errors.append("summary_figure_naming_version_matches")
+    if require_figure_integrity and figure_errors:
+        raise PrecisionAwareGradCamError(
+            "B.2 figure inventory is incomplete or inconsistent: " + ", ".join(sorted(set(figure_errors)))
+        )
     fingerprints = _json_object(root / "output_asset_fingerprints.json", "B.2 output_asset_fingerprints.json")
     expected_files = fingerprints.get("files")
     if not isinstance(expected_files, list):
@@ -2236,6 +2324,8 @@ def verify_b2_bundle(output_dir: Path) -> dict[str, Any]:
         "execution_contract_record_count": len(execution_rows),
         "physical_cam_count": len(physical_rows),
         "role_count": len(role_rows),
+        "figure_audit": figure_audit,
+        "figure_integrity_required": require_figure_integrity,
         "test_prediction_artifacts_loaded": False,
         "test_images_decoded_or_inferred": False,
     }
@@ -2294,6 +2384,7 @@ def write_b2_bundle(execution: B2Execution, output_dir: Path) -> Path:
             "input_fingerprints_unchanged": execution.input_fingerprints_before == execution.input_fingerprints_after,
             "runtime_seconds": execution.runtime_seconds,
             "figures": figures,
+            "figure_naming_version": FIGURE_NAMING_VERSION,
             "limitations": [
                 "A precision-induced class flip is recorded as an execution-contract finding, not proof that FP32 is universally superior.",
                 "An FP32 explanation whose prediction differs from the original stored AMP prediction is not labelled as an exact explanation of the original AMP execution.",
@@ -2324,3 +2415,121 @@ def write_b2_bundle(execution: B2Execution, output_dir: Path) -> Path:
         return _publish(staging, output, completed=completed)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+
+def _csv_bool(value: Any) -> bool:
+    return str(value).strip().casefold() in {"true", "1"}
+
+
+def _b2_figure_audit(
+    root: Path,
+    manifest: Mapping[str, Any],
+    summary: Mapping[str, Any],
+    selection: Sequence[Mapping[str, str]],
+    spatial_rows: Sequence[Mapping[str, str]],
+) -> dict[str, Any]:
+    """Prove figure inventory completeness from semantic comparison records.
+
+    Legacy v1 paths are reconstructed with case_id and therefore reveal the
+    historical cross-experiment collision. New generation uses pilot_case_id.
+    """
+    naming_version = str(manifest.get("figure_naming_version") or "legacy_case_id_target_v1")
+    source_paths = {
+        f"figures/{row['case_id']}__original_mri.png"
+        for row in selection
+    }
+    comparison_by_path: dict[str, list[Mapping[str, str]]] = defaultdict(list)
+    for row in spatial_rows:
+        # Every spatial record corresponds to one requested AMP/FP32 comparison
+        # panel when both physical maps were generated. A completed bundle has no
+        # failed physical assets, so the semantic record is authoritative.
+        if naming_version == FIGURE_NAMING_VERSION:
+            path = f"figures/{row['pilot_case_id']}__target_{row['target_class_index']}_precision_comparison.png"
+        else:
+            path = f"figures/{row['case_id']}__target_{row['target_class_index']}_precision_comparison.png"
+        comparison_by_path[path].append(row)
+    expected_comparison_paths = set(comparison_by_path)
+    expected_paths = source_paths | expected_comparison_paths
+    duplicate_semantic_paths = {
+        path: [
+            {
+                "pilot_case_id": item["pilot_case_id"],
+                "experiment_id": item["experiment_id"],
+                "target_class_index": item["target_class_index"],
+                "comparison_id": item["comparison_id"],
+            }
+            for item in rows
+        ]
+        for path, rows in comparison_by_path.items()
+        if len(rows) > 1
+    }
+    missing_semantic_comparison_records = [
+        {
+            "pilot_case_id": item["pilot_case_id"],
+            "experiment_id": item["experiment_id"],
+            "target_class_index": item["target_class_index"],
+            "comparison_id": item["comparison_id"],
+            "collided_path": path,
+        }
+        for path, rows in comparison_by_path.items()
+        for item in rows[1:]
+    ]
+    manifest_figures = manifest.get("figures")
+    summary_figures = summary.get("figures")
+    manifest_paths = [str(path) for path in manifest_figures] if isinstance(manifest_figures, list) else []
+    summary_paths = [str(path) for path in summary_figures] if isinstance(summary_figures, list) else []
+    figures_root = root / "figures"
+    actual_paths: set[str] = set()
+    unsafe_figure_entries: list[str] = []
+    if figures_root.is_symlink() or not figures_root.is_dir():
+        unsafe_figure_entries.append("figures_directory_missing_or_unsafe")
+    else:
+        for path in figures_root.rglob("*"):
+            if path.is_dir():
+                continue
+            if path.is_symlink() or not path.is_file() or path.suffix.casefold() != ".png":
+                unsafe_figure_entries.append(path.relative_to(root).as_posix())
+                continue
+            actual_paths.add(path.relative_to(root).as_posix())
+    duplicate_manifest_paths = sorted({path for path in manifest_paths if manifest_paths.count(path) > 1})
+    duplicate_summary_paths = sorted({path for path in summary_paths if summary_paths.count(path) > 1})
+    return {
+        "figure_naming_version": naming_version,
+        "expected_source_figure_count": len(source_paths),
+        "expected_comparison_figure_count": len(spatial_rows),
+        "expected_unique_comparison_figure_count": len(expected_comparison_paths),
+        "expected_unique_figure_count": len(expected_paths),
+        "actual_png_figure_count": len(actual_paths),
+        "manifest_figure_entry_count": len(manifest_paths),
+        "summary_figure_entry_count": len(summary_paths),
+        "duplicate_semantic_comparison_paths": duplicate_semantic_paths,
+        "missing_semantic_comparison_records": missing_semantic_comparison_records,
+        "duplicate_manifest_paths": duplicate_manifest_paths,
+        "duplicate_summary_paths": duplicate_summary_paths,
+        "missing_expected_paths": sorted(expected_paths - actual_paths),
+        "unexpected_actual_paths": sorted(actual_paths - expected_paths),
+        "manifest_paths_match_expected_set": set(manifest_paths) == expected_paths,
+        "summary_paths_match_expected_set": set(summary_paths) == expected_paths,
+        "manifest_summary_paths_match": manifest_paths == summary_paths,
+        "unsafe_figure_entries": unsafe_figure_entries,
+    }
+
+
+def _figure_audit_errors(audit: Mapping[str, Any]) -> list[str]:
+    errors: list[str] = []
+    for key in (
+        "duplicate_semantic_comparison_paths",
+        "missing_semantic_comparison_records",
+        "duplicate_manifest_paths",
+        "duplicate_summary_paths",
+        "missing_expected_paths",
+        "unexpected_actual_paths",
+        "unsafe_figure_entries",
+    ):
+        if audit.get(key):
+            errors.append(key)
+    for key in ("manifest_paths_match_expected_set", "summary_paths_match_expected_set", "manifest_summary_paths_match"):
+        if audit.get(key) is not True:
+            errors.append(key)
+    return errors
