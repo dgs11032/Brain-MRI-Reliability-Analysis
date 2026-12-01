@@ -450,6 +450,25 @@ def _read_csv_rows(path: Path, label: str, required_fields: Sequence[str]) -> tu
         with candidate.open("r", encoding="utf-8-sig", newline="") as source:
             reader = csv.DictReader(source)
             fields = list(reader.fieldnames or [])
+
+            # Phase 11.7 CSV metric naming compatibility
+            if candidate.name == "experiment_comparison.csv":
+                aliases = {
+                    "precision": "mean_precision",
+                    "recall": "mean_recall",
+                    "specificity": "mean_specificity",
+                    "pixel_accuracy": "mean_pixel_accuracy",
+                }
+
+                fields = [
+                    aliases[field]
+                    if field in aliases
+                    and aliases[field] not in fields
+                    else field
+                    for field in fields
+                ]
+                reader.fieldnames = fields
+
             missing = [field for field in required_fields if field not in fields]
             if missing:
                 raise OptimizationError(f"{label} is missing fields: {missing}.")
