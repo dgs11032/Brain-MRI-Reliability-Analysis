@@ -410,19 +410,33 @@ def load_phase13_bundle(phase13_output_dir: Path, phase12_bundle: Any) -> Phase1
     if config.get("selected_model_id") != SELECTED_MODEL_ID or abs(float(config.get("selected_threshold", math.nan)) - LOCKED_THRESHOLD) > 1e-12:
         raise SegmentationRobustnessError("Phase 13 configuration does not certify locked S06 threshold 0.50.")
     phase12_ids = tuple(str(value) for value in phase12_bundle.prediction.sample_ids)
-    if "test_sample_ids" not in config or "test_sample_ids" not in summary:
-        raise SegmentationRobustnessError("Phase 13 config and summary must explicitly record Test sample IDs.")
-    configured_ids = tuple(str(value) for value in config["test_sample_ids"])
-    summary_ids = tuple(str(value) for value in summary["test_sample_ids"])
-    if configured_ids != phase12_ids or summary_ids != phase12_ids or not phase12_ids:
-        raise SegmentationRobustnessError("Phase 13 Test sample IDs do not align with Phase 12.")
-    for label, payload in (("uncertainty_config", config), ("uncertainty_summary", summary)):
-        if payload.get("test_sample_count") not in (None, len(phase12_ids)):
-            raise SegmentationRobustnessError(f"Phase 13 {label}.test_sample_count does not match Phase 12.")
-    if config.get("test_sample_ids_sha256") != _path_hash(configured_ids):
-        raise SegmentationRobustnessError("Phase 13 configuration Test ID hash is invalid.")
-    if summary.get("test_sample_ids_sha256") != _path_hash(summary_ids):
-        raise SegmentationRobustnessError("Phase 13 summary Test ID hash is invalid.")
+    if not phase12_ids or len(set(phase12_ids)) != len(phase12_ids):
+        raise SegmentationRobustnessError("Phase 12 Test IDs are empty or duplicated.")
+
+    expected_hash = _path_hash(phase12_ids)
+
+    for label, payload in (
+        ("uncertainty_config", config),
+        ("uncertainty_summary", summary),
+        ("evaluation_integrity_checks", integrity),
+    ):
+        if payload.get("test_sample_count") != len(phase12_ids):
+            raise SegmentationRobustnessError(f"Phase 13 {label} sample count mismatch.")
+
+        if payload.get("test_sample_ids_sha256") != expected_hash:
+            raise SegmentationRobustnessError(f"Phase 13 {label} Test ID hash mismatch.")
+
+        if "test_sample_ids" in payload:
+            recorded_ids = tuple(str(value) for value in payload["test_sample_ids"])
+            if recorded_ids != phase12_ids:
+                raise SegmentationRobustnessError(f"Phase 13 {label} Test ID order mismatch.")
+
+    if integrity.get("test_sample_ids_unique") is not True:
+        raise SegmentationRobustnessError("Phase 13 Test ID uniqueness was not verified.")
+
+    if integrity.get("prediction_artifact_per_image_sample_id_alignment") is not True:
+        raise SegmentationRobustnessError("Phase 13 Test ID alignment was not verified.")
+
     if config.get("source_phase12_report_version") not in (None, PHASE12_REPORT_VERSION):
         raise SegmentationRobustnessError("Phase 13 source report version is not Phase 12.")
     scope = integrity.get("analysis_scope")
@@ -2179,7 +2193,17 @@ def _run_analysis_from_loaded_inputs(
                     batch_size=args.batch_size, num_workers=args.num_workers,
                 )
                 metadata = _condition_metadata(corruption, severity)
-                rows.extend(analyze_condition_rows(clean_samples, probabilities, **metadata, boundary_band_width_pixels=boundary_width, high_entropy_percentile=entropy_percentile))
+                rows.extend(
+                    analyze_condition_rows(
+                        clean_samples,
+                        probabilities,
+                        corruption=metadata["corruption"],
+                        severity=metadata["severity"],
+                        severity_value=metadata["severity_value"],
+                        boundary_band_width_pixels=boundary_width,
+                        high_entropy_percentile=entropy_percentile,
+                    )
+                )
                 runtime["condition_inference_count"] += 1
                 runtime["inference_time_seconds"] += float(condition_runtime.get("inference_time_seconds", 0.0))
                 peak = condition_runtime.get("peak_gpu_memory_mb")

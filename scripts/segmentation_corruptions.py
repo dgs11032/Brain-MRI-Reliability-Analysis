@@ -331,8 +331,20 @@ def validate_determinism(sample_id: str = "phase14_determinism_check", shape: tu
     repeat = apply_corruption(image, "gaussian_noise", 5, sample_id=sample_id)
     if not np.array_equal(high, repeat):
         raise CorruptionValidationError("Gaussian Noise is not deterministic for a repeated sample_id")
-    if not np.allclose((low - image) / 0.01, (high - image) / 0.12, atol=5e-6, rtol=0.0):
-        raise CorruptionValidationError("Gaussian Noise severity levels do not share one scaled realization")
+    noise = standard_noise_realization(sample_id, shape)
+    for severity in SEVERITY_LEVELS:
+        sigma = float(parameter_for_severity("gaussian_noise", severity))
+        actual = apply_corruption(
+            image, "gaussian_noise", severity, sample_id=sample_id
+        )
+        expected = np.clip(
+            image + sigma * noise, 0.0, 1.0
+        ).astype(np.float32)
+
+        if not np.allclose(actual, expected, atol=1e-7, rtol=0.0):
+            raise CorruptionValidationError(
+                "Gaussian Noise severity levels do not share one scaled realization"
+            )
     for corruption in CORRUPTION_ORDER:
         first = apply_corruption(image, corruption, 3, sample_id=sample_id)
         second = apply_corruption(image, corruption, 3, sample_id=sample_id)
