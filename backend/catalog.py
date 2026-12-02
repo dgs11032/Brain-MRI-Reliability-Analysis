@@ -172,6 +172,49 @@ class ResearchArtifactsCatalog:
         },
     }
 
+    _RESOURCE_FILES: Mapping[str, tuple[str, ...]] = {
+        "final_segmentation": (
+            "final_test_config.json",
+            "final_test_summary.json",
+            "overall_metrics.csv",
+            "classwise_metrics.csv",
+            "sizewise_metrics.csv",
+            "per_image_metrics.csv",
+            "boundary_metrics.csv",
+            "bootstrap_confidence_intervals.csv",
+            "validation_test_comparison.csv",
+            "failure_cases.csv",
+            "galleries/gallery_manifest.csv",
+        ),
+        "uncertainty": (
+            "uncertainty_config.json",
+            "uncertainty_summary.json",
+            "per_image_uncertainty.csv",
+            "classwise_uncertainty.csv",
+            "sizewise_uncertainty.csv",
+            "class_size_uncertainty.csv",
+            "calibration_metrics.csv",
+            "calibration_bins.csv",
+            "uncertainty_performance_correlations.csv",
+            "risk_coverage.csv",
+            "error_detection_metrics.csv",
+        ),
+        "robustness": (
+            "robustness_config.json",
+            "robustness_summary.json",
+            "corruption_protocol.json",
+            "per_image_robustness.csv",
+            "corruption_severity_metrics.csv",
+            "classwise_robustness.csv",
+            "sizewise_robustness.csv",
+            "class_corruption_metrics.csv",
+            "size_corruption_metrics.csv",
+            "prediction_stability.csv",
+            "uncertainty_degradation.csv",
+            "robustness_failure_cases.csv",
+        ),
+    }
+
     def __init__(self, settings: BackendSettings) -> None:
         self.settings = settings
         self._specs = (
@@ -276,6 +319,60 @@ class ResearchArtifactsCatalog:
         except (OSError, ValueError, json.JSONDecodeError):
             base["error"] = "research bundle is missing, malformed, or unsafe"
         return base
+
+    def resource_path(self, artifact_id: str, reference: str) -> Path:
+        """Resolve one allowlisted read-only bundle resource.
+
+        The endpoint deliberately exposes data tables and approved figure/gallery
+        directories only. Checkpoint, prediction archive, and arbitrary path
+        access are never part of this allowlist.
+        """
+        spec = next((item for item in self._specs if item.artifact_id == artifact_id), None)
+        if spec is None:
+            raise SampleNotFoundError(f"Unknown research artifact_id: {artifact_id}", code="artifact_not_found")
+        if spec.root.is_symlink() or not spec.root.is_dir():
+            raise CatalogUnavailableError("configured research bundle is unavailable", code="artifact_unavailable")
+        try:
+            normalized = self._safe_relative(reference)
+        except ValueError as exception:
+            raise SampleNotFoundError("invalid artifact resource", code="artifact_resource_not_found") from exception
+
+        allowed = set(self._RESOURCE_FILES.get(artifact_id, ()))
+        allowed.add(spec.summary_filename)
+        allowed.add(spec.integrity_filename)
+        for refs in spec.capabilities.values():
+            allowed.update(ref for ref in refs if not ref.endswith("/"))
+
+        permitted = normalized in allowed
+        if normalized.startswith("figures/") or normalized.startswith("galleries/"):
+            permitted = Path(normalized).suffix.casefold() in {".png", ".jpg", ".jpeg", ".webp", ".svg", ".csv", ".json"}
+        if normalized.startswith("web_assets/"):
+            relative_web = normalized.removeprefix("web_assets/")
+            if relative_web == "asset_manifest.json":
+                permitted = True
+            else:
+                manifest_path = spec.root / "web_assets" / "asset_manifest.json"
+                if manifest_path.is_file() and not manifest_path.is_symlink():
+                    try:
+                        manifest = self._read_json(manifest_path)
+                        manifest_assets = manifest.get("assets", [])
+                        permitted = isinstance(manifest_assets, list) and relative_web in manifest_assets
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        permitted = False
+
+        if not permitted:
+            raise SampleNotFoundError("artifact resource is not allowlisted", code="artifact_resource_not_found")
+        candidate = spec.root.joinpath(*PurePosixPath(normalized).parts)
+        if candidate.is_symlink():
+            raise SampleNotFoundError("artifact resource is unavailable", code="artifact_resource_not_found")
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(spec.root.resolve())
+        except (OSError, ValueError) as exception:
+            raise SampleNotFoundError("artifact resource is outside the configured bundle", code="artifact_resource_not_found") from exception
+        if not resolved.is_file() or resolved.is_symlink():
+            raise SampleNotFoundError("artifact resource is unavailable", code="artifact_resource_not_found")
+        return resolved
 
     def list(self) -> list[dict[str, Any]]:
         return [self._describe(spec) for spec in self._specs]

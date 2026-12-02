@@ -99,6 +99,17 @@ class VisualizationAsset(StrictModel):
     description: str
 
 
+class GroundTruthPredictionMetrics(StrictModel):
+    """Metrics for one prediction against an approved dataset target."""
+
+    dice: float
+    iou: float
+    boundary_f1: float
+    tp_pixels: int
+    fp_pixels: int
+    fn_pixels: int
+
+
 class PredictionPayload(StrictModel):
     source: Literal["dataset_sample", "upload"]
     sample_id: str
@@ -115,6 +126,7 @@ class PredictionPayload(StrictModel):
     device: str
     asset_kinds: list[str] = Field(default_factory=list)
     ground_truth_available: bool
+    ground_truth_metrics: GroundTruthPredictionMetrics | None = None
 
 
 class GroundTruthMetrics(StrictModel):
@@ -213,6 +225,7 @@ __all__ = [
     "SampleDetailResponse",
     "VisualizationAsset",
     "PredictionPayload",
+    "GroundTruthPredictionMetrics",
     "GroundTruthMetrics",
     "ComparisonMetrics",
     "InferenceResponse",

@@ -113,6 +113,7 @@ def build_visualization_assets(
     assets.append(_asset("original_segmentation_overlay", _overlay_mask(original_image, original_prediction, (225, 55, 45)), mode="RGB", value_range=(0.0, 255.0), description="Original MRI with the prediction mask overlaid; image and mask remain separate."))
     assets.append(_asset("original_probability_map", _scalar_rgb(original_probability), mode="RGB", value_range=(0.0, 1.0), description="Original foreground probability map; RGB is a display encoding of scalar probability."))
     assets.append(_asset("original_uncertainty_map", _scalar_rgb(original_entropy), mode="RGB", value_range=(0.0, 1.0), description="Original normalized binary predictive entropy map from Phase 13."))
+    assets.append(_asset("original_boundary_uncertainty_overlay", _overlay_scalar_on_mask(original_image, original_entropy, boundary_band), mode="RGB", value_range=(0.0, 1.0), description="Original MRI with normalized entropy displayed in the predicted boundary band."))
     assets.append(_asset("original_maximum_class_probability_map", _scalar_rgb(original_maximum_class_probability), mode="RGB", value_range=(0.0, 1.0), description="Original maximum class probability map max(p, 1-p)."))
 
     if modified_image is not None and modified_probability is not None and modified_prediction is not None and modified_entropy is not None and modified_maximum_class_probability is not None:

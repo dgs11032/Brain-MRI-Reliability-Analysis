@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import base64
 import binascii
+import io
 import logging
+import mimetypes
 import uuid
 from typing import Any
 
-from fastapi import FastAPI, Request
+import numpy as np
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from PIL import Image
 from pydantic import ValidationError
 
 from .catalog import ResearchArtifactsCatalog, SampleCatalog
-from .errors import Phase15Error, SampleNotFoundError, InputValidationError
-from .inference import InferenceEngine
+from .errors import CatalogUnavailableError, Phase15Error, SampleNotFoundError, InputValidationError
+from .inference import InferenceEngine, preprocess_uploaded_bytes
 from .inference_imports import corruption_module
 from .schemas import (
     CorruptionsResponse,
@@ -338,6 +343,32 @@ def create_app(
             "catalog_error": None,
         }
 
+    @app.get("/api/samples/{sample_id}/image", responses={404: {"model": ErrorResponse}, 503: {"model": ErrorResponse}})
+    async def sample_image(sample_id: str) -> Response:
+        """Return the approved sample after the locked 256x256 preprocessing."""
+        record = catalog.get(sample_id)
+        if record.image_path is None or record.image_path.is_symlink() or not record.image_path.is_file():
+            raise CatalogUnavailableError("the selected approved sample image is unavailable", code="sample_image_unavailable")
+        try:
+            raw = record.image_path.read_bytes()
+            processed = preprocess_uploaded_bytes(
+                raw,
+                record.image_path.name,
+                max_bytes=runtime_settings.max_upload_bytes,
+                max_image_pixels=runtime_settings.max_image_pixels,
+            )
+            buffer = io.BytesIO()
+            Image.fromarray(np.rint(processed * 255.0).clip(0, 255).astype(np.uint8), mode="L").save(buffer, format="PNG")
+        except Exception as exception:
+            if isinstance(exception, Phase15Error):
+                raise CatalogUnavailableError("the approved sample image could not be decoded", code="sample_image_unavailable") from exception
+            raise CatalogUnavailableError("the approved sample image could not be read", code="sample_image_unavailable") from exception
+        return Response(
+            content=buffer.getvalue(),
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=300"},
+        )
+
     @app.get("/api/samples/{sample_id}", response_model=SampleDetailResponse, responses={404: {"model": ErrorResponse}, 503: {"model": ErrorResponse}})
     async def sample_detail(sample_id: str) -> dict[str, Any]:
         record = catalog.get(sample_id)
@@ -356,6 +387,14 @@ def create_app(
         if "/" in artifact_id or "\\" in artifact_id or ".." in artifact_id:
             raise SampleNotFoundError("invalid artifact_id", code="artifact_not_found")
         return artifacts.get(artifact_id)
+
+    @app.get("/api/research/artifacts/{artifact_id}/resource/{resource_path:path}", responses={404: {"model": ErrorResponse}, 503: {"model": ErrorResponse}})
+    async def research_artifact_resource(artifact_id: str, resource_path: str) -> FileResponse:
+        if "/" in artifact_id or "\\" in artifact_id or ".." in artifact_id:
+            raise SampleNotFoundError("invalid artifact_id", code="artifact_not_found")
+        path = artifacts.resource_path(artifact_id, resource_path)
+        media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        return FileResponse(path, media_type=media_type, filename=None)
 
     @app.post(
         "/api/inference",
@@ -402,6 +441,25 @@ def create_app(
                 include_assets=submission["include_assets"],
             )
         return _with_request_id(payload, uuid.uuid4().hex)
+
+    # A production build is served from the same origin so SageMaker proxy
+    # prefixes do not require a hard-coded localhost URL in the browser.
+    frontend_dist = runtime_settings.project_root / "frontend" / "dist"
+    frontend_index = frontend_dist / "index.html"
+    frontend_assets = frontend_dist / "assets"
+    if frontend_index.is_file() and not frontend_index.is_symlink():
+        if frontend_assets.is_dir() and not frontend_assets.is_symlink():
+            app.mount("/assets", StaticFiles(directory=frontend_assets), name="frontend-assets")
+
+        @app.get("/", include_in_schema=False)
+        async def frontend_index_route() -> FileResponse:
+            return FileResponse(frontend_index, media_type="text/html")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def frontend_spa_fallback(full_path: str) -> FileResponse:
+            if full_path == "health" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API route not found")
+            return FileResponse(frontend_index, media_type="text/html")
 
     return app
 

@@ -384,6 +384,18 @@ class InferenceEngine:
         )
 
     def _prediction_payload(self, result: PredictionResult, asset_kinds: Sequence[str]) -> dict[str, Any]:
+        ground_truth_metrics: dict[str, Any] | None = None
+        if result.target is not None:
+            pixel_metrics = phase14_module._mask_metrics(result.target, result.prediction)
+            boundary_metrics = phase14_module._boundary_metrics(result.target, result.prediction)
+            ground_truth_metrics = {
+                "dice": float(pixel_metrics["dice"]),
+                "iou": float(pixel_metrics["iou"]),
+                "boundary_f1": float(boundary_metrics["boundary_f1"]),
+                "tp_pixels": int(pixel_metrics["tp_pixels"]),
+                "fp_pixels": int(pixel_metrics["fp_pixels"]),
+                "fn_pixels": int(pixel_metrics["fn_pixels"]),
+            }
         return {
             "source": result.source,
             "sample_id": result.sample_id,
@@ -400,6 +412,7 @@ class InferenceEngine:
             "device": "unknown" if self._device is None else str(self._device),
             "asset_kinds": list(asset_kinds),
             "ground_truth_available": result.target is not None,
+            "ground_truth_metrics": ground_truth_metrics,
         }
 
     def infer_sample(self, sample_id: str, *, include_assets: bool = True) -> dict[str, Any]:

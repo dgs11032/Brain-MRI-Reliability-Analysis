@@ -35,7 +35,7 @@ Develop a reproducible research workflow for brain MRI classification and segmen
 | GPU training | AWS SageMaker JupyterLab (planned) |
 | Dataset storage | AWS S3 (planned) |
 | Version control | GitHub (to be configured later) |
-| Research interface | Web-based platform (planned) |
+| Research interface | React 18, TypeScript, Vite, FastAPI single-origin production serving |
 
 ## Development workflow
 
@@ -49,4 +49,4 @@ Develop a reproducible research workflow for brain MRI classification and segmen
 
 ## Current scope
 
-This initial repository contains project documentation and dependency definitions only. It does not include datasets, cloud access, trained models, frontend code, or a Git/GitHub configuration.
+Phase 16 includes the React/Vite interactive research platform in `frontend/`, the Midnight Intelligence application shell, seven research routes, and the read-only FastAPI resource boundary documented in `docs/phase16_interactive_platform.md`. The local checkout still intentionally excludes datasets, the S06 checkpoint, processed segmentation pairs, and generated Phase 12–14 segmentation bundles. Without those approved SageMaker artifacts the service starts in a degraded state and does not generate substitute predictions or metrics.

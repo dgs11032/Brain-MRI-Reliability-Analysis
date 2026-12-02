@@ -112,3 +112,9 @@ dist/
 # Operating-system artifacts
 .DS_Store
 Thumbs.db
+
+# Frontend dependencies
+frontend/node_modules/
+frontend/*.tsbuildinfo
+frontend/vite.config.js
+frontend/vite.config.d.ts
