@@ -31,3 +31,8 @@ PyYAML
 # Interactive research environment
 jupyterlab
 ipywidgets
+
+# Phase 15 lightweight inference API
+fastapi
+uvicorn[standard]
+python-multipart
