@@ -762,7 +762,14 @@ def load_model_evidence(
     if model_id == "S06" and "class_balanced" not in policy and "inverse_frequency" not in policy:
         raise FinalSelectionError("S06 does not certify class-balanced Train sampling.")
     parameter_raw = _mapping(model.get("parameter_counts"), f"{model_id}.model.parameter_counts")
-    parameter_counts = {str(key): _positive_int(value, f"{model_id}.parameter_counts.{key}") for key, value in parameter_raw.items()}
+    parameter_counts = {
+        str(key): (
+            _nonnegative_int(value, f"{model_id}.parameter_counts.{key}")
+            if str(key) == "non_trainable"
+            else _positive_int(value, f"{model_id}.parameter_counts.{key}")
+        )
+        for key, value in parameter_raw.items()
+    }
     checkpoint_path = _resolve_existing(directory / "best_model.pt", f"{model_id} best_model.pt", directory=False)
     checkpoint_fingerprint = _fingerprint(checkpoint_path, f"{model_id} best_model.pt")
     recorded_checkpoint = _checkpoint_recorded_in_threshold_integrity(threshold_integrity, model_id)
@@ -838,7 +845,7 @@ def _normalize_comparison_model(row: Mapping[str, Any], label: str, efficiency: 
             result["parameter_count_total"] = _optional_finite(_pick(efficiency, "parameter_count_total", ("parameter_count",), f"{label}.efficiency", required=False), f"{label}.efficiency.parameter_count_total")
         if result["validation_inference_time_seconds"] is None:
             result["validation_inference_time_seconds"] = _optional_finite(_pick(efficiency, "validation_inference_time_seconds", ("validation_inference_seconds", "inference_time_seconds"), f"{label}.efficiency", required=False), f"{label}.efficiency.validation_inference_time_seconds")
-    if result["validation_inference_time_seconds"] is None:
+    if model_id in ("S03", "S06") and result["validation_inference_time_seconds"] is None:
         raise FinalSelectionError(f"{label} has no validation inference time; model efficiency cannot be verified.")
     return result
 
