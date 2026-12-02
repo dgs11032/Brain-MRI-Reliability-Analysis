@@ -1251,7 +1251,12 @@ def build_validation_test_comparison(lock: FinalModelLock, overall: Mapping[str,
     for class_name in CLASS_NAMES:
         current = class_by_name[class_name]
         for metric, validation_key in class_fields:
-            validation_value = _finite(validation_classes[class_name].get(validation_key), f"Validation {class_name}.{validation_key}")
+            raw_validation_value = validation_classes[class_name].get(validation_key)
+            if raw_validation_value is None and validation_key in (
+                "mean_specificity", "mean_pixel_accuracy"
+            ):
+                continue
+            validation_value = _finite(raw_validation_value, f"Validation {class_name}.{validation_key}")
             test_value = current.get(metric)
             if test_value is None:
                 continue
@@ -1383,7 +1388,7 @@ def make_figures(
         ]
         labeled_values = [(label, values) for label, values in labeled_values if values]
         if labeled_values:
-            axis.boxplot([values for _, values in labeled_values], labels=[label for label, _ in labeled_values], showmeans=True)
+            axis.boxplot([values for _, values in labeled_values], tick_labels=[label for label, _ in labeled_values], showmeans=True)
             axis.set_ylim(0, 1)
             axis.tick_params(axis="x", rotation=25)
             axis.set_ylabel(metric.upper())
@@ -1430,7 +1435,7 @@ def make_figures(
         if group:
             groups.append(group)
             labels.append(str(row["size_bin"]).title())
-    axis.boxplot(groups, labels=labels, showmeans=True)
+    axis.boxplot(groups, tick_labels=labels, showmeans=True)
     axis.set_ylim(0, 1)
     axis.tick_params(axis="x", rotation=35)
     axis.set_ylabel("Dice")
@@ -1472,7 +1477,7 @@ def make_figures(
     for axis, field, title in zip(axes, ("hd95", "assd", "boundary_f1"), ("HD95 (pixels)", "ASSD (pixels)", "Boundary F1")):
         values = [float(case.boundary[field]) for case in cases if case.boundary[field] is not None]
         if values:
-            axis.boxplot(values, labels=["Test"], showmeans=True)
+            axis.boxplot(values, tick_labels=["Test"], showmeans=True)
             if field == "boundary_f1":
                 axis.set_ylim(0, 1)
         else:
