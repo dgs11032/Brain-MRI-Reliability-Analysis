@@ -1796,11 +1796,14 @@ def render_report(
     image_uris = {reference: _data_uri_png(bundle_root, reference) for reference in (*figure_paths, *gallery_paths) if Path(reference).suffix.casefold() == ".png"}
     figure_by_stem = {Path(reference).stem: uri for reference, uri in image_uris.items() if reference.startswith("figures/")}
     gallery_by_stem = {Path(reference).stem: uri for reference, uri in image_uris.items() if reference.startswith("galleries/")}
-    def image(stem: str, alt: str) -> str:
+    def image(stem: str, alt: str, *, clickable: bool = False) -> str:
         uri = figure_by_stem.get(stem) or gallery_by_stem.get(stem)
         if uri is None:
             raise OptimizationError(f"Report is missing embedded image asset {stem}.")
-        return f'<img src="{html.escape(uri, quote=True)}" alt="{html.escape(alt, quote=True)}">'
+        image_markup = f'<img class="report-image" src="{html.escape(uri, quote=True)}" alt="{html.escape(alt, quote=True)}" loading="lazy" decoding="async">'
+        if not clickable:
+            return image_markup
+        return f'<a class="image-link" href="{html.escape(uri, quote=True)}" target="_blank" rel="noopener">{image_markup}</a>'
     models = summary.get("models", [])
     candidate_rows: list[list[Any]] = []
     for model in models:
@@ -1819,7 +1822,7 @@ def render_report(
         if reference.endswith(".png")
     )
     gallery_sections = "".join(
-        f"<div class=\"figure-card\"><h3>{html.escape(Path(reference).stem.replace('_', ' ').title())}</h3>{image(Path(reference).stem, Path(reference).stem)}</div>"
+        f"<div class=\"figure-card\"><h3>{html.escape(Path(reference).stem.replace('_', ' ').title())}</h3>{image(Path(reference).stem, Path(reference).stem, clickable=True)}</div>"
         for reference in gallery_paths
         if reference.endswith(".png")
     )
@@ -1827,7 +1830,7 @@ def render_report(
 <html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>NeuroScope-AI · Phase 11.8 Segmentation Threshold Optimization</title>
 <style>
 :root {{ --navy:#071b35; --teal:#0f766e; --blue:#2563eb; --violet:#7c3aed; --cyan:#0891b2; --amber:#ea580c; --bg:#f5f8fc; --panel:#fff; --line:#d9e3ed; --muted:#64748b; }}
-* {{ box-sizing:border-box; }} body {{ margin:0; color:#17263d; background:var(--bg); font:15px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Arial,sans-serif; }} header {{ padding:34px max(24px,calc((100vw - 1540px)/2)); color:#fff; background:linear-gradient(120deg,#071b35,#123a5e 60%,#0f766e); border-bottom:4px solid #30b4ac; }} h1 {{ margin:0; font-size:31px; }} header p {{ max-width:1100px; color:#dce9f3; }} main {{ max-width:1540px; margin:auto; padding:26px; }} section {{ background:var(--panel); border:1px solid var(--line); border-radius:14px; box-shadow:0 4px 18px rgba(8,35,63,.06); padding:18px; margin:20px 0; }} h2 {{ color:var(--navy); margin:0 0 9px; }} h3 {{ color:#23405e; margin:8px 0; font-size:16px; }} .notice {{ border-left:5px solid var(--amber); color:#6f4208; }} .metric-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; }} .metric {{ border:1px solid var(--line); border-radius:12px; padding:14px; }} .metric strong {{ display:block; color:var(--navy); font-size:24px; }} .metric span {{ color:var(--muted); font-size:12px; }} .figure-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); gap:16px; }} .figure-card {{ border:1px solid var(--line); border-radius:12px; padding:10px; background:#fff; }} .figure-card img {{ display:block; width:100%; height:auto; border-radius:8px; }} table {{ width:100%; border-collapse:collapse; font-size:13px; }} th,td {{ border:1px solid var(--line); padding:7px 8px; text-align:left; vertical-align:top; }} th {{ background:#eef4f9; color:var(--navy); }} pre {{ max-height:420px; overflow:auto; background:#f8fafc; border:1px solid var(--line); border-radius:10px; padding:13px; font-size:12px; }} .muted {{ color:var(--muted); }} .pass {{ color:#0f766e; font-weight:700; }}
+* {{ box-sizing:border-box; }} body {{ margin:0; overflow-x:hidden; color:#17263d; background:var(--bg); font:15px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Arial,sans-serif; }} header {{ padding:34px max(24px,calc((100vw - 1540px)/2)); color:#fff; background:linear-gradient(120deg,#071b35,#123a5e 60%,#0f766e); border-bottom:4px solid #30b4ac; }} h1 {{ margin:0; font-size:31px; }} header p {{ max-width:1100px; color:#dce9f3; }} main {{ max-width:1540px; margin:auto; padding:26px; }} section {{ background:var(--panel); border:1px solid var(--line); border-radius:14px; box-shadow:0 4px 18px rgba(8,35,63,.06); padding:18px; margin:20px 0; }} h2 {{ color:var(--navy); margin:0 0 9px; }} h3 {{ color:#23405e; margin:8px 0; font-size:16px; }} .notice {{ border-left:5px solid var(--amber); color:#6f4208; }} .metric-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; }} .metric {{ border:1px solid var(--line); border-radius:12px; padding:14px; }} .metric strong {{ display:block; color:var(--navy); font-size:24px; }} .metric span {{ color:var(--muted); font-size:12px; }} .figure-grid {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; align-items:start; min-width:0; max-width:100%; }} .figure-card {{ min-width:0; max-width:100%; overflow:hidden; border:1px solid var(--line); border-radius:12px; padding:10px; background:#fff; }} .figure-card h3 {{ min-width:0; overflow-wrap:anywhere; word-break:break-word; }} .figure-card img {{ display:block; width:100%; max-width:100%; height:auto; object-fit:contain; border-radius:8px; }} .image-link {{ display:block; min-width:0; max-width:100%; overflow:hidden; }} section,main,pre,table {{ min-width:0; max-width:100%; }} table {{ width:100%; border-collapse:collapse; font-size:13px; table-layout:fixed; }} th,td {{ border:1px solid var(--line); padding:7px 8px; text-align:left; vertical-align:top; overflow-wrap:anywhere; word-break:break-word; }} th {{ background:#eef4f9; color:var(--navy); }} pre {{ max-height:420px; overflow:auto; background:#f8fafc; border:1px solid var(--line); border-radius:10px; padding:13px; font-size:12px; }} .muted {{ color:var(--muted); }} .pass {{ color:#0f766e; font-weight:700; }} @media (max-width:900px) {{ .figure-grid {{ grid-template-columns:minmax(0,1fr); }} main {{ padding:18px; }} }} @media (max-width:480px) {{ main {{ padding:12px; }} section {{ padding:13px; }} }}
 </style></head><body>
 <header><h1>NeuroScope-AI · Phase 11.8 Segmentation Threshold Optimization</h1><p>Validation-only post-hoc threshold analysis for formal S03 and S06 pretrained ResNet34 U-Net checkpoints. No model was retrained, no Test asset was opened, and no final model or threshold was automatically selected.</p></header>
 <main>
@@ -1849,6 +1852,41 @@ def render_report(
 <section><h2>Conclusion</h2><p>The bundle provides threshold-response and model trade-off evidence for S03 and S06. It does not establish a final model, a final threshold, independent generalization, clinical validity, or Test performance.</p></section>
 <section><h2>Run Summary</h2><pre>{html.escape(json.dumps(summary, ensure_ascii=False, indent=2))}</pre></section>
 </main></body></html>"""
+
+
+def _resolve_existing_output_directory(value: Path) -> Path:
+    """Resolve one completed Phase 11.8 bundle for report-only regeneration."""
+    output = _resolve_existing_path(value, "existing threshold optimization output", directory=True, root=SEGMENTATION_DIR)
+    if output.parent.name != "threshold_optimization" or output.parent.parent != SEGMENTATION_DIR.resolve():
+        raise OptimizationError(
+            "Existing threshold optimization output must be reports/segmentation/threshold_optimization/<directory>."
+        )
+    return output
+
+
+def regenerate_report(output_dir: Path) -> Path:
+    """Rebuild only the HTML from an existing completed Phase 11.8 bundle.
+
+    This path intentionally reads the stored summary, integrity report, and
+    existing PNG/SVG assets. It never loads a checkpoint, manifest pair, model,
+    or GPU and never recomputes metrics or bootstrap results.
+    """
+    output = _resolve_existing_output_directory(output_dir)
+    summary = _read_json(output / "threshold_optimization_summary.json", "existing threshold optimization summary")
+    config = _read_json(output / "threshold_optimization_config.json", "existing threshold optimization config")
+    integrity = _read_json(output / "evaluation_integrity_checks.json", "existing threshold optimization integrity checks")
+    if summary.get("report_version") != REPORT_VERSION or config.get("report_version") != REPORT_VERSION:
+        raise OptimizationError("Existing output is not a Phase 11.8 threshold optimization bundle.")
+    if summary.get("status") != "completed_validation_only" or integrity.get("overall_pass") is not True:
+        raise OptimizationError("Existing Phase 11.8 output is not a completed bundle with passing integrity checks.")
+    figure_paths = summary.get("figures")
+    gallery_paths = summary.get("galleries")
+    if not isinstance(figure_paths, list) or not isinstance(gallery_paths, list):
+        raise OptimizationError("Existing Phase 11.8 summary does not contain figure and gallery asset lists.")
+    report_html = render_report(summary, [str(path) for path in figure_paths], [str(path) for path in gallery_paths], output)
+    report_path = output / "threshold_optimization_report.html"
+    _write_text(report_path, report_html)
+    return report_path
 
 
 def _build_baseline_comparison_rows(evaluations: Mapping[str, ModelEvaluation]) -> list[JsonDict]:
@@ -2289,6 +2327,7 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=None, help="Optional DataLoader worker override; otherwise each formal training_config value is reused.")
     parser.add_argument("--bootstrap-repetitions", type=int, default=BOOTSTRAP_REPETITIONS)
     parser.add_argument("--bootstrap-seed", type=int, default=BOOTSTRAP_SEED)
+    parser.add_argument("--report-only", action="store_true", help="Regenerate only threshold_optimization_report.html from an existing completed output bundle; do not run inference or recompute metrics.")
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
     args = parser.parse_args(argv)
     if args.batch_size is not None and args.batch_size < 1:
@@ -2310,6 +2349,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_arguments(argv)
     configure_logging(args.log_level)
     try:
+        if args.report_only:
+            report = regenerate_report(args.output_dir)
+            LOGGER.info("Phase 11.8 HTML report regenerated without inference: %s", report)
+            return 0
         final_dataset.ensure_sagemaker_runtime()
         output = run_optimization(args)
     except (OptimizationError, final_dataset.FinalDatasetError, experiment.SegmentationExperimentError, baseline.SegmentationTrainingError, segmentation_eda.SegmentationEdaError, OSError, ValueError, RuntimeError, csv.Error, json.JSONDecodeError) as exception:

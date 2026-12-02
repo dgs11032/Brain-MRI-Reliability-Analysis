@@ -109,7 +109,11 @@ class StandaloneHtmlTests(unittest.TestCase):
                 gallery_paths,
                 root,
             )
-            self.assertEqual(page.count("data:image/png;base64,"), len(figure_stems) + len(gallery_stems))
+            self.assertEqual(page.count('src="data:image/png;base64,'), len(figure_stems) + len(gallery_stems))
+            self.assertEqual(page.count('href="data:image/png;base64,'), len(gallery_stems))
+            self.assertIn("max-width:100%", page)
+            self.assertIn("min-width:0", page)
+            self.assertIn("@media (max-width:900px)", page)
             self.assertNotIn('src="figures/', page)
             self.assertNotIn('src="galleries/', page)
             encoded = re.search(r"data:image/png;base64,([^\"]+)", page)
