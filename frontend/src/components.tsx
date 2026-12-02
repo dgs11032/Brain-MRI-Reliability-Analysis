@@ -262,3 +262,35 @@ export function AssetPreview({ src, alt, label }: { src?: string; alt: string; l
 export function joinClass(...values: Array<string | false | null | undefined>): string {
   return values.filter(Boolean).join(' ');
 }
+
+/** Decorative interface motif only. It is intentionally not an MRI or patient anatomy asset. */
+export function EtherealBrain({ className = '' }: { className?: string }) {
+  return <div className={`ethereal-brain ${className}`} aria-hidden="true">
+    <span className="brain-aura brain-aura-one" />
+    <span className="brain-aura brain-aura-two" />
+    <svg viewBox="0 0 520 360" role="presentation">
+      <defs>
+        <linearGradient id="brain-shell" x1="0" x2="1" y1="0" y2="1">
+          <stop offset="0" stopColor="#F3F1FC" stopOpacity=".84" />
+          <stop offset=".45" stopColor="#C4B5F4" stopOpacity=".8" />
+          <stop offset="1" stopColor="#9ED5EF" stopOpacity=".6" />
+        </linearGradient>
+        <linearGradient id="brain-core" x1="0" x2="1" y1="1" y2="0">
+          <stop offset="0" stopColor="#A49AE8" stopOpacity=".18" />
+          <stop offset="1" stopColor="#9ED5EF" stopOpacity=".42" />
+        </linearGradient>
+        <filter id="brain-soft-glow" x="-40%" y="-40%" width="180%" height="180%">
+          <feGaussianBlur stdDeviation="7" result="blur" />
+          <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+        </filter>
+      </defs>
+      <path className="brain-shell" d="M258 37c-29-26-70-24-91 4-34-10-66 14-66 48-34 7-49 47-28 73-25 28-8 70 26 76-5 35 31 60 62 45 17 35 63 34 84 4 23 29 67 27 85-7 32 14 67-11 61-46 33-14 39-57 12-79 15-33-10-70-45-68-15-36-65-43-100-25Z" fill="url(#brain-core)" stroke="url(#brain-shell)" strokeWidth="3" />
+      <path className="brain-ridge" d="M190 52c25 14 21 36 2 47s-19 31 5 40 27 29 8 42-20 32 5 43M242 42c-16 20-11 36 10 48s20 32-3 46-20 32 7 44 23 27 2 42M302 49c-21 16-23 37-2 51s19 29-3 43-17 29 6 41 25 31 4 50M147 96c21 5 32 20 20 38s-4 32 22 37M342 95c-25 10-31 27-15 42s4 31-18 39" fill="none" stroke="url(#brain-shell)" strokeOpacity=".82" strokeWidth="3" strokeLinecap="round" filter="url(#brain-soft-glow)" />
+      <path className="brain-circuit" d="M116 121h54l24-26h43M350 121h-47l-25-27h-35M125 188h50l22 26h45M347 188h-46l-25 27h-37M232 77v207M194 142h54M274 143h51" fill="none" stroke="#9ED5EF" strokeOpacity=".62" strokeWidth="1.5" strokeDasharray="2 8" />
+      <g className="brain-nodes" fill="#F3F1FC">
+        <circle cx="116" cy="121" r="4" /><circle cx="350" cy="121" r="4" /><circle cx="125" cy="188" r="4" /><circle cx="347" cy="188" r="4" /><circle cx="232" cy="77" r="4" /><circle cx="232" cy="284" r="4" /><circle cx="248" cy="142" r="3" /><circle cx="274" cy="143" r="3" />
+      </g>
+    </svg>
+    <div className="brain-orbit brain-orbit-one" /><div className="brain-orbit brain-orbit-two" />
+  </div>;
+}

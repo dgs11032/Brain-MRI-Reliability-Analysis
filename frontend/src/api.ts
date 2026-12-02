@@ -6,6 +6,7 @@ import type {
   HealthResponse,
   InferenceResponse,
   ModelInfo,
+  SamplePage,
   SampleSummary,
 } from './types';
 
@@ -125,13 +126,17 @@ export async function getArtifacts(): Promise<ArtifactSummary[]> {
   return body.artifacts;
 }
 
-export async function getSamples(params: { split?: string; offset?: number; limit?: number } = {}): Promise<SampleSummary[]> {
+export async function getSamplePage(params: { split?: string; offset?: number; limit?: number } = {}): Promise<SamplePage> {
   const search = new URLSearchParams({
     split: params.split || 'Test',
     offset: String(params.offset || 0),
     limit: String(params.limit || 100),
   });
-  const body = await requestJson<{ samples: SampleSummary[] }>(`/api/samples?${search.toString()}`);
+  return requestJson<SamplePage>(`/api/samples?${search.toString()}`);
+}
+
+export async function getSamples(params: { split?: string; offset?: number; limit?: number } = {}): Promise<SampleSummary[]> {
+  const body = await getSamplePage(params);
   return body.samples;
 }
 

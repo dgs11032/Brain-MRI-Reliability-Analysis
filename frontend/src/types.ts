@@ -62,6 +62,16 @@ export interface SampleSummary {
   inference_supported: boolean;
 }
 
+export interface SamplePage {
+  samples: SampleSummary[];
+  total: number;
+  offset: number;
+  limit: number;
+  split: string;
+  catalog_available: boolean;
+  catalog_error: string | null;
+}
+
 export interface CorruptionSlider {
   minimum: number;
   maximum: number;

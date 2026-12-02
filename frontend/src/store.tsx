@@ -14,7 +14,7 @@ import {
   getCorruptionProtocol,
   getHealth,
   getModelInfo,
-  getSamples,
+  getSamplePage,
   runInference as requestInference,
   runRobustness as requestRobustness,
 } from './api';
@@ -44,6 +44,8 @@ interface AppContextValue extends AppBootstrap {
   backendStatus: OperationStatus;
   backendError: string | null;
   samples: SampleSummary[];
+  sampleTotal: number | null;
+  sampleLimit: number | null;
   samplesStatus: OperationStatus;
   samplesError: string | null;
   inferenceStatus: OperationStatus;
@@ -88,6 +90,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [overlayOpacity, setOverlayOpacity] = useState(0.75);
 
   const [samples, setSamples] = useState<SampleSummary[]>([]);
+  const [sampleTotal, setSampleTotal] = useState<number | null>(null);
+  const [sampleLimit, setSampleLimit] = useState<number | null>(null);
   const [samplesStatus, setSamplesStatus] = useState<OperationStatus>('idle');
   const [samplesError, setSamplesError] = useState<string | null>(null);
   const [inferenceStatus, setInferenceStatus] = useState<OperationStatus>('idle');
@@ -153,10 +157,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setSamplesStatus('loading');
     setSamplesError(null);
     try {
-      const result = await getSamples({ split: 'Test', limit: 100 });
-      setSamples(result);
+      const result = await getSamplePage({ split: 'Test', limit: 100 });
+      setSamples(result.samples);
+      setSampleTotal(result.total);
+      setSampleLimit(result.limit);
       setSamplesStatus('success');
-      return result;
+      return result.samples;
     } catch (error) {
       setSamplesStatus('error');
       setSamplesError(publicError(error));
@@ -285,6 +291,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     backendStatus,
     backendError,
     samples,
+    sampleTotal,
+    sampleLimit,
     samplesStatus,
     samplesError,
     inferenceStatus,
@@ -322,6 +330,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     runInference,
     runRobustness,
     samples,
+    sampleLimit,
+    sampleTotal,
     samplesError,
     samplesStatus,
     selectedLayer,
