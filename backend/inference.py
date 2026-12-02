@@ -26,7 +26,7 @@ from torch.utils.data import Dataset
 from .catalog import SampleCatalog, SampleRecord
 from .comparison import build_comparison
 from .errors import ArtifactUnavailableError, InferenceEngineError, InputValidationError
-from .inference_imports import corruption_module, phase12_module, phase13_module, segmentation_eda
+from .inference_imports import corruption_module, phase12_module, phase13_module, phase14_module, segmentation_eda
 from .settings import BackendSettings
 from .visualization import build_visualization_assets
 
